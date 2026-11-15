@@ -1,10 +1,18 @@
 /**
- * Compaction Model Extension
+ * Compaction Model & Semantic State Prompt Extension
  *
- * Allows configuring a dedicated (typically faster/cheaper) model and thinking level
- * for context compaction (`/compact` & auto-compaction) and `/tree` branch summarization,
- * while preserving 100% of Pi's native summarization format, split-turn handling, and
- * cumulative `<read-files>` / `<modified-files>` tracking.
+ * 1. Injects high-precision semantic state preservation guidelines (inspired by
+ *    arXiv:2611.05306 Appendix A) into `/compact`, auto-compaction, and `/tree`
+ *    branch summarization:
+ *    - Separates verified facts from unverified hypotheses
+ *    - Tracks verification status of code/config modifications
+ *    - Preserves failed paths / ruled-out approaches to prevent rework
+ *    - Records actionable next steps, completion criteria, and recall pointers
+ *
+ * 2. Allows configuring a dedicated (typically faster/cheaper) model and thinking level
+ *    for context compaction and branch summarization, while preserving 100% of Pi's
+ *    native summarization format, split-turn handling, and cumulative
+ *    `<read-files>` / `<modified-files>` tracking.
  *
  * Configuration priority (highest to lowest):
  * 1. CLI flag: `--compact-model <provider/modelId>`
@@ -51,6 +59,21 @@ import {
 import { fuzzyFilter, Input, SelectList, truncateToWidth } from "@earendil-works/pi-tui";
 
 const VALID_THINKING_LEVELS: readonly ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh"];
+
+const SEMANTIC_STATE_COMPACTION_GUIDELINES = `Follow these state-preservation rules within the required sections above:
+1. Separate Verified Facts from Hypotheses: Never state unverified guesses or suspected causes as facts; tag unverified ideas explicitly as "[Hypothesis]" in In Progress or Critical Context.
+2. Track Verification Status: For completed or ongoing file changes in Progress, note exact paths/symbols AND verification status (e.g. tested & passing, typechecked only, untested, or uncommitted).
+3. Record Failed Paths & Ruled-Out Ideas: In Key Decisions or Blocked, briefly note approaches or commands that were tried and failed (and why) so the next turn does not repeat dead ends.
+4. Concrete Next Steps & Done Criteria: List remaining subgoals in execution order, specify the immediate next command or edit, and state the condition for completion.
+5. Pointers Over Hallucination: Tool outputs above may be truncated. Never invent missing logs, metrics, or code—record exact known values/locations in Critical Context and note how to retrieve omitted details (e.g. \`session_recall\` search/read or a narrow file/command check).`;
+
+function mergeCompactionInstructions(customInstructions?: string): string {
+	const trimmed = customInstructions?.trim();
+	if (!trimmed) {
+		return SEMANTIC_STATE_COMPACTION_GUIDELINES;
+	}
+	return `User priority instructions: ${trimmed}\n\n${SEMANTIC_STATE_COMPACTION_GUIDELINES}`;
+}
 
 interface CompactionModelConfig {
 	/** Ordered list of model candidates (e.g. ["anthropic/claude-haiku-4-5", "gemini-2.5-flash"]) */
@@ -272,6 +295,8 @@ function findCandidateModel(
 
 /**
  * Resolve the actual model + auth to use for summarization.
+ * Falls back to the active session model so semantic compaction guidelines still apply
+ * even when no separate `fastModel` is configured.
  */
 async function resolveCompactionTarget(
 	pi: ExtensionAPI,
@@ -284,32 +309,36 @@ async function resolveCompactionTarget(
 			env?: Record<string, string>;
 			thinkingLevel: ThinkingLevel;
 			source: CompactionModelConfig["source"];
+			usesCustomTarget: boolean;
 	  }
 	| undefined
 > {
 	const config = resolveConfig(pi, ctx.cwd);
 
-	// If no custom model and no custom thinking level configured, let Pi run its default compaction
-	if (config.models.length === 0 && !config.thinkingLevel) {
-		return undefined;
-	}
-
-	// Case A: Only thinkingLevel is customized, model follows active session model
-	if (config.models.length === 0 && config.thinkingLevel && ctx.model) {
+	const fallbackToSessionModel = async (thinkingOverride?: ThinkingLevel) => {
+		if (!ctx.model) return undefined;
 		const auth = await ctx.modelRegistry.getApiKeyAndHeaders(ctx.model);
 		if (!auth.ok) return undefined;
+		const currentThinking = pi.getThinkingLevel();
+		const effectiveThinking = thinkingOverride ?? currentThinking;
 		const requestModel = auth.baseUrl ? { ...ctx.model, baseUrl: auth.baseUrl } : ctx.model;
 		return {
 			model: requestModel,
 			apiKey: auth.apiKey,
 			headers: auth.headers,
 			env: auth.env,
-			thinkingLevel: config.thinkingLevel,
+			thinkingLevel: effectiveThinking,
 			source: config.source,
+			usesCustomTarget: Boolean(thinkingOverride && thinkingOverride !== currentThinking),
 		};
+	};
+
+	// No custom model configured: follow active session model (with optional thinking override)
+	if (config.models.length === 0) {
+		return fallbackToSessionModel(config.thinkingLevel);
 	}
 
-	// Case B: Try each configured candidate model in order
+	// Try each configured candidate model in order
 	const errors: string[] = [];
 	for (const candidate of config.models) {
 		const found = findCandidateModel(ctx, candidate);
@@ -322,14 +351,21 @@ async function resolveCompactionTarget(
 			errors.push(`${found.model.provider}/${found.model.id} 鉴权失败 (${auth.error})`);
 			continue;
 		}
+		const targetThinking = found.thinkingOverride ?? config.thinkingLevel ?? "off";
+		const isSameAsActive =
+			Boolean(ctx.model) &&
+			found.model.provider === ctx.model!.provider &&
+			found.model.id === ctx.model!.id &&
+			targetThinking === pi.getThinkingLevel();
 		const requestModel = auth.baseUrl ? { ...found.model, baseUrl: auth.baseUrl } : found.model;
 		return {
 			model: requestModel,
 			apiKey: auth.apiKey,
 			headers: auth.headers,
 			env: auth.env,
-			thinkingLevel: found.thinkingOverride ?? config.thinkingLevel ?? "off",
+			thinkingLevel: targetThinking,
 			source: config.source,
+			usesCustomTarget: !isSameAsActive,
 		};
 	}
 
@@ -339,7 +375,7 @@ async function resolveCompactionTarget(
 			"warning",
 		);
 	}
-	return undefined;
+	return fallbackToSessionModel(config.thinkingLevel);
 }
 
 /**
@@ -381,6 +417,29 @@ function isFastModel(model: Model<Api>): boolean {
 	);
 }
 
+function collectPreviousHookBranchFiles(entries: SessionEntry[]): {
+	readFiles: Set<string>;
+	modifiedFiles: Set<string>;
+} {
+	const readFiles = new Set<string>();
+	const modifiedFiles = new Set<string>();
+	for (const entry of entries) {
+		if (entry.type !== "branch_summary" || !entry.fromHook || !entry.details) continue;
+		const details = entry.details as { readFiles?: unknown; modifiedFiles?: unknown };
+		if (Array.isArray(details.readFiles)) {
+			for (const file of details.readFiles) {
+				if (typeof file === "string") readFiles.add(file);
+			}
+		}
+		if (Array.isArray(details.modifiedFiles)) {
+			for (const file of details.modifiedFiles) {
+				if (typeof file === "string") modifiedFiles.add(file);
+			}
+		}
+	}
+	return { readFiles, modifiedFiles };
+}
+
 export default function compactionModelExtension(pi: ExtensionAPI): void {
 	pi.registerFlag("fast-model", {
 		description: "Lightweight model for compaction, scout exploration, and branch summaries (e.g. anthropic/claude-haiku-4-5)",
@@ -398,26 +457,16 @@ export default function compactionModelExtension(pi: ExtensionAPI): void {
 
 		const { preparation, branchEntries, customInstructions, signal } = event;
 
-		// If the target model is identical to the active session model and thinking level is unchanged,
-		// let Pi run its default flow directly.
-		const currentThinking = pi.getThinkingLevel();
-		if (
-			ctx.model &&
-			target.model.provider === ctx.model.provider &&
-			target.model.id === ctx.model.id &&
-			target.thinkingLevel === currentThinking
-		) {
-			return;
-		}
-
 		preservePreviousHookFileOps(branchEntries, preparation.fileOps);
 
 		const modelLabel = `${target.model.provider}/${target.model.id}`;
-		const thinkingBadge = target.thinkingLevel !== "off" ? `:${target.thinkingLevel}` : "";
-		ctx.ui.notify(
-			`⚡ 正在使用 ${modelLabel}${thinkingBadge} 压缩上下文 (${preparation.tokensBefore.toLocaleString()} tokens)...`,
-			"info",
-		);
+		if (target.usesCustomTarget) {
+			const thinkingBadge = target.thinkingLevel !== "off" ? `:${target.thinkingLevel}` : "";
+			ctx.ui.notify(
+				`⚡ 正在使用 ${modelLabel}${thinkingBadge} 压缩上下文 (${preparation.tokensBefore.toLocaleString()} tokens)...`,
+				"info",
+			);
+		}
 
 		try {
 			const result = await compact(
@@ -425,7 +474,7 @@ export default function compactionModelExtension(pi: ExtensionAPI): void {
 				target.model,
 				target.apiKey,
 				target.headers,
-				customInstructions,
+				mergeCompactionInstructions(customInstructions),
 				signal,
 				target.thinkingLevel,
 				undefined,
@@ -445,11 +494,13 @@ export default function compactionModelExtension(pi: ExtensionAPI): void {
 			if (signal.aborted) {
 				return { cancel: true };
 			}
-			const message = error instanceof Error ? error.message : String(error);
-			ctx.ui.notify(
-				`使用 ${modelLabel} 压缩失败 (${message})，正在回退到默认模型重试...`,
-				"warning",
-			);
+			if (target.usesCustomTarget) {
+				const message = error instanceof Error ? error.message : String(error);
+				ctx.ui.notify(
+					`使用 ${modelLabel} 压缩失败 (${message})，正在回退到默认模型重试...`,
+					"warning",
+				);
+			}
 			return;
 		}
 	});
@@ -464,16 +515,15 @@ export default function compactionModelExtension(pi: ExtensionAPI): void {
 		const target = await resolveCompactionTarget(pi, ctx);
 		if (!target) return;
 
-		if (
-			ctx.model &&
-			target.model.provider === ctx.model.provider &&
-			target.model.id === ctx.model.id
-		) {
-			return;
+		const modelLabel = `${target.model.provider}/${target.model.id}`;
+		if (target.usesCustomTarget) {
+			ctx.ui.notify(`⚡ 正在使用 ${modelLabel} 生成分支摘要...`, "info");
 		}
 
-		const modelLabel = `${target.model.provider}/${target.model.id}`;
-		ctx.ui.notify(`⚡ 正在使用 ${modelLabel} 生成分支摘要...`, "info");
+		const branchInstructions =
+			preparation.replaceInstructions && preparation.customInstructions
+				? preparation.customInstructions
+				: mergeCompactionInstructions(preparation.customInstructions);
 
 		try {
 			const result = await generateBranchSummary(preparation.entriesToSummarize, {
@@ -482,7 +532,8 @@ export default function compactionModelExtension(pi: ExtensionAPI): void {
 				headers: target.headers,
 				env: target.env,
 				signal,
-				customInstructions: preparation.customInstructions,
+				thinkingLevel: target.thinkingLevel,
+				customInstructions: branchInstructions,
 				replaceInstructions: preparation.replaceInstructions,
 			});
 
@@ -493,13 +544,41 @@ export default function compactionModelExtension(pi: ExtensionAPI): void {
 				throw new Error(result.error ?? "Empty branch summary");
 			}
 
+			const prevHookFiles = collectPreviousHookBranchFiles(preparation.entriesToSummarize);
+			const modifiedFiles = [...new Set<string>([
+				...prevHookFiles.modifiedFiles,
+				...(result.modifiedFiles ?? []),
+			])].sort();
+			const modifiedLookup = new Set(modifiedFiles);
+			const readFiles = [...new Set<string>(
+				[...prevHookFiles.readFiles, ...(result.readFiles ?? [])].filter(
+					(file) => !modifiedLookup.has(file),
+				),
+			)].sort();
+
+			let mergedSummary = result.summary;
+			if (prevHookFiles.readFiles.size > 0 || prevHookFiles.modifiedFiles.size > 0) {
+				const stripped = mergedSummary
+					.replace(/\n*<read-files>[\s\S]*?<\/read-files>/g, "")
+					.replace(/\n*<modified-files>[\s\S]*?<\/modified-files>/g, "")
+					.trimEnd();
+				const fileSections: string[] = [];
+				if (readFiles.length > 0) {
+					fileSections.push(`<read-files>\n${readFiles.join("\n")}\n</read-files>`);
+				}
+				if (modifiedFiles.length > 0) {
+					fileSections.push(`<modified-files>\n${modifiedFiles.join("\n")}\n</modified-files>`);
+				}
+				mergedSummary = fileSections.length > 0 ? `${stripped}\n\n${fileSections.join("\n\n")}` : stripped;
+			}
+
 			return {
 				summary: {
-					summary: result.summary,
+					summary: mergedSummary,
 					usage: result.usage,
 					details: {
-						readFiles: result.readFiles ?? [],
-						modifiedFiles: result.modifiedFiles ?? [],
+						readFiles,
+						modifiedFiles,
 					},
 				},
 			};
@@ -507,8 +586,10 @@ export default function compactionModelExtension(pi: ExtensionAPI): void {
 			if (signal.aborted) {
 				return { cancel: true };
 			}
-			const message = error instanceof Error ? error.message : String(error);
-			ctx.ui.notify(`分支摘要使用 ${modelLabel} 失败 (${message})，回退到默认模型`, "warning");
+			if (target.usesCustomTarget) {
+				const message = error instanceof Error ? error.message : String(error);
+				ctx.ui.notify(`分支摘要使用 ${modelLabel} 失败 (${message})，回退到默认模型`, "warning");
+			}
 			return;
 		}
 	});

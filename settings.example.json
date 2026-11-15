@@ -8,9 +8,15 @@
   },
   "microCompaction": {
     "enabled": true,
+    "smartSelection": true,
+    "deduplicateReads": true,
     "cacheTtlMinutes": 6,
     "keepRecentToolSteps": 6,
     "minToolResultChars": 3000,
+    "smartMinWindows": 4,
+    "smartTriggerTokens": 12000,
+    "expectedFutureTurns": 5,
+    "minNetGainTokens": 1200,
     "clearAtLeastTokens": 30000
   }
 }

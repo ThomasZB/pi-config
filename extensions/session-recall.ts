@@ -17,29 +17,31 @@
  *      something done in an earlier session, the LLM uses `session_recall` (`session_id: "previous"`
  *      or `scope: "project"`) to read or search past sessions.
  *
- * 3. Cache-Aware Micro-Compaction (Claude Code `maybeTimeBasedMicrocompact` + `clear_at_least`):
- *    - While Prompt Cache is HOT (idle gap < `cacheTtlMinutes`, default 6 min) and old tool output
- *      bloat is below `clearAtLeastTokens` (default 30,000 tokens), ZERO historical messages are
- *      modified — preserving 100% prefix cache hits.
- *    - When the user returns after an idle gap >= `cacheTtlMinutes` (default 6 min, when the 5-min
- *      server-side prompt cache has already expired anyway) OR when old tool outputs
- *      accumulate >= `clearAtLeastTokens`, large old tool outputs (`bash`, `read`, `grep`, `codemode`,
- *      `web_fetch`, old images, etc.) older than `keepRecentToolSteps` (default 6 steps) are
- *      batch-compacted into `[Head 10 lines + Tail 8 lines + #seq recall ref]`.
+ * 3. Smart Cache-Aware Workspace Window Management (`fastModel` + Position-Aware Cache ROI):
+ *    - Deduplicates unchanged `read` outputs on the fly (`tool_result` hook, zero cache invalidation;
+ *      compares exact file content so external user edits are always shown in full).
+ *    - Detects deterministically superseded `read` snapshots when a modified file is re-read later.
+ *    - Evaluates workspace clutter on new user prompts (including mid-run `steer` / `followUp` messages)
+ *      using `fastModel` over a compact window tab-bar view to close noisy/expired investigation outputs
+ *      while keeping active reference files open.
+ *    - Applies a Position-Aware Suffix Cache ROI formula before mutating hot prefixes: folding near the
+ *      tail has near-zero cache invalidation cost, while early windows behind a large hot prefix wait
+ *      until expected savings outweigh cache rewrite cost or the cache TTL naturally expires.
  *    - Persisted via a `custom` session entry (`session_recall_microcompact`) and applied in `context`
  *      BEFORE the LLM request so `assistant.usage.totalTokens` in the footer always reflects the true
  *      API token count (without triggering Pi's `context_edit` `chars/4` estimator fallback glitch).
  *
  * Commands:
- * - `/recall` or `/recall status`  Show recall & micro-compaction status and saved tokens
- * - `/recall ttl <minutes>`        Set cache expiry idle threshold in minutes (default: 6)
- * - `/recall compact`              Manually run micro-compaction on old oversized tool outputs now
- * - `/recall on` / `/recall off`   Enable or disable automatic cache-aware micro-compaction
+ * - `/recall` or `/recall status`     Show recall, smart window manager & micro-compaction status
+ * - `/recall ttl <minutes>`           Set cache expiry idle threshold in minutes (default: 6)
+ * - `/recall smart [on | off]`        Enable or disable `fastModel` smart window selection
+ * - `/recall compact [all]`           Run smart micro-compaction now (`all` forces folding every candidate)
+ * - `/recall on` / `/recall off`      Enable or disable automatic micro-compaction
  */
 
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { StringEnum } from "@earendil-works/pi-ai";
+import { type Api, type Model, StringEnum } from "@earendil-works/pi-ai";
 import {
 	type ExtensionAPI,
 	type ExtensionContext,
@@ -102,17 +104,42 @@ export interface MicroCompactionConfig {
 	 */
 	cacheTtlMinutes: number;
 	/**
-	 * Number of most recent assistant/tool steps whose tool outputs are always kept intact (default: 6).
-	 * Much more accurate than counting user messages when a single user prompt triggers 20+ tool calls.
+	 * Number of most recent assistant/tool steps whose tool outputs are always kept intact
+	 * within the active turn (default: 6).
 	 */
 	keepRecentToolSteps: number;
 	/** Minimum character length of a single toolResult to be eligible for micro-compaction (default: 3000) */
 	minToolResultChars: number;
 	/**
-	 * Minimum estimated tokens to clear when triggering while cache is still hot (default: 30000).
-	 * Prevents small incremental edits from invalidating a hot cache.
+	 * Hard upper safety bound (tokens) for context-rot protection even behind a large cache (default: 30000).
 	 */
 	clearAtLeastTokens: number;
+	/**
+	 * Use `fastModel` to judge which open tool windows are noisy/expired vs still needed (default: true).
+	 */
+	smartSelection: boolean;
+	/**
+	 * Intercept duplicate `read` outputs at `tool_result` when exact file text is already open (default: true).
+	 */
+	deduplicateReads: boolean;
+	/**
+	 * Minimum open candidate windows (default: 4) or candidate tokens (`smartTriggerTokens`, default: 12000)
+	 * to wake `fastModel` while prompt cache is still hot.
+	 */
+	smartMinWindows: number;
+	smartTriggerTokens: number;
+	/**
+	 * Expected future LLM requests within the hot cache window used by Position-Aware Cache ROI (default: 5).
+	 */
+	expectedFutureTurns: number;
+	/**
+	 * Minimum net equivalent input tokens gained before breaking a hot prefix (default: 1200).
+	 */
+	minNetGainTokens: number;
+	/**
+	 * Optional dedicated model spec override for smart window selection (falls back to `fastModel`).
+	 */
+	model?: string;
 }
 
 interface PinnedMicroEdit {
@@ -134,6 +161,12 @@ const DEFAULT_MC_CONFIG: MicroCompactionConfig = {
 	keepRecentToolSteps: 6,
 	minToolResultChars: 3000,
 	clearAtLeastTokens: 30000,
+	smartSelection: true,
+	deduplicateReads: true,
+	smartMinWindows: 4,
+	smartTriggerTokens: 12000,
+	expectedFutureTurns: 5,
+	minNetGainTokens: 1200,
 };
 
 const CUSTOM_MICROCOMPACT_TYPE = "session_recall_microcompact";
@@ -142,6 +175,9 @@ const MAX_READ_CHARS_LIMIT = 24000;
 const HEAD_KEEP_LINES = 10;
 const TAIL_KEEP_LINES = 8;
 const MICRO_COMPACTED_SENTINEL = "[Micro-compacted toolResult";
+const UNCHANGED_READ_SENTINEL = "[Unchanged file already open in active context";
+const MIN_DEDUP_READ_CHARS = 800;
+const SMART_JUDGE_TIMEOUT_MS = 10000;
 const ESTIMATED_IMAGE_TOKENS = 2000;
 
 /**
@@ -152,11 +188,14 @@ const promptAppendixCache = new Map<string, string>();
 
 /**
  * Pinned micro-compaction edits for the active session, keyed by `toolCallId`.
- * Once an edit is triggered (after cache TTL expiry or threshold), it is persisted in a
+ * Once an edit is triggered (after cache TTL expiry or ROI check), it is persisted in a
  * `custom` entry (`session_recall_microcompact`) and applied deterministically in `pi.on("context")`.
  */
 const pinnedEditsByCallId = new Map<string, PinnedMicroEdit>();
+const judgedKeptCallIds = new Set<string>();
 let hydratedSessionKey = "";
+let lastEvaluatedUserEntryId = "";
+let deduplicatedReadCount = 0;
 
 function readSettingsFile(filePath: string): Record<string, any> | undefined {
 	if (!fs.existsSync(filePath)) return undefined;
@@ -235,12 +274,66 @@ function resolveMicroCompactionConfig(cwd: string): MicroCompactionConfig {
 				? gMc.clearAtLeastTokens
 				: DEFAULT_MC_CONFIG.clearAtLeastTokens;
 
+	const smartSelection =
+		typeof pMc.smartSelection === "boolean"
+			? pMc.smartSelection
+			: typeof gMc.smartSelection === "boolean"
+				? gMc.smartSelection
+				: DEFAULT_MC_CONFIG.smartSelection;
+
+	const deduplicateReads =
+		typeof pMc.deduplicateReads === "boolean"
+			? pMc.deduplicateReads
+			: typeof gMc.deduplicateReads === "boolean"
+				? gMc.deduplicateReads
+				: DEFAULT_MC_CONFIG.deduplicateReads;
+
+	const smartMinWindows =
+		typeof pMc.smartMinWindows === "number"
+			? pMc.smartMinWindows
+			: typeof gMc.smartMinWindows === "number"
+				? gMc.smartMinWindows
+				: DEFAULT_MC_CONFIG.smartMinWindows;
+
+	const smartTriggerTokens =
+		typeof pMc.smartTriggerTokens === "number"
+			? pMc.smartTriggerTokens
+			: typeof gMc.smartTriggerTokens === "number"
+				? gMc.smartTriggerTokens
+				: DEFAULT_MC_CONFIG.smartTriggerTokens;
+
+	const expectedFutureTurns =
+		typeof pMc.expectedFutureTurns === "number"
+			? pMc.expectedFutureTurns
+			: typeof gMc.expectedFutureTurns === "number"
+				? gMc.expectedFutureTurns
+				: DEFAULT_MC_CONFIG.expectedFutureTurns;
+
+	const minNetGainTokens =
+		typeof pMc.minNetGainTokens === "number"
+			? pMc.minNetGainTokens
+			: typeof gMc.minNetGainTokens === "number"
+				? gMc.minNetGainTokens
+				: DEFAULT_MC_CONFIG.minNetGainTokens;
+
+	const customModel =
+		(typeof pMc.model === "string" && pMc.model.trim()) ||
+		(typeof gMc.model === "string" && gMc.model.trim()) ||
+		undefined;
+
 	return {
 		enabled,
 		cacheTtlMinutes: Math.max(0, rawTtl),
 		keepRecentToolSteps: Math.max(2, keepRecentToolSteps),
 		minToolResultChars: Math.max(1000, minToolResultChars),
 		clearAtLeastTokens: Math.max(2000, clearAtLeastTokens),
+		smartSelection,
+		deduplicateReads,
+		smartMinWindows: Math.max(1, smartMinWindows),
+		smartTriggerTokens: Math.max(2000, smartTriggerTokens),
+		expectedFutureTurns: Math.max(1, expectedFutureTurns),
+		minNetGainTokens: Math.max(0, minNetGainTokens),
+		model: customModel,
 	};
 }
 
@@ -548,40 +641,48 @@ function buildMicroCompactedText(
 	].join("\n");
 }
 
-/**
- * Evaluate and stage Cache-Aware Micro-Compaction candidates.
- *
- * Triggers ONLY when:
- * 1. `force === true` (user ran `/recall compact`), OR
- * 2. Idle time since last assistant message >= `config.cacheTtlMinutes` (server cache expired anyway -> FREE cleanup!), OR
- * 3. Total savable tokens in old tool steps (>= `keepRecentToolSteps` ago) >= `config.clearAtLeastTokens`.
- */
-function evaluateAndStageMicroCompaction(
-	pi: ExtensionAPI,
-	ctx: ExtensionContext,
-	config: MicroCompactionConfig,
-	mode: "turn_start" | "mid_turn" | "manual" = "turn_start",
-): {
-	triggered: boolean;
-	reason?: string;
-	count: number;
-	savedChars: number;
-	savedTokensApprox: number;
-	gapMinutes: number;
-} {
-	const force = mode === "manual";
-	if (!config.enabled && !force) {
-		return { triggered: false, count: 0, savedChars: 0, savedTokensApprox: 0, gapMinutes: 0 };
-	}
+interface ToolCallMeta {
+	toolCallId: string;
+	toolName: string;
+	argsSummary: string;
+	readAbsPath?: string;
+	readOffset?: number;
+	readLimit?: number;
+}
 
-	const branch = ctx.sessionManager.getBranch();
-	const parsed = indexBranchEntries(branch, ctx.sessionManager.getSessionId(), ctx.sessionManager.getSessionFile());
-	const seqById = new Map<string, number>();
-	for (const item of parsed.entries) {
-		seqById.set(item.id, item.seq);
-	}
+interface ActiveReadSnapshot {
+	branchIdx: number;
+	seq: number;
+	toolCallId: string;
+	absPath: string;
+	rawText: string;
+	startLine: number;
+	endLine: number;
+	isFullUnboundedRead: boolean;
+	isTruncated: boolean;
+}
 
-	// Find active boundary (after latest compaction)
+interface CandidateWindow extends PinnedMicroEdit {
+	branchIdx: number;
+	savedTokens: number;
+	hasImage: boolean;
+	lineCount: number;
+	argsSummary: string;
+	headPreview: string;
+	tailPreview: string;
+	userTurnsAgo: number;
+	stepsAgo: number;
+	supersededBySeq?: number;
+}
+
+function normalizeReadPath(rawPath: unknown, cwd: string): string | undefined {
+	if (typeof rawPath !== "string") return undefined;
+	const trimmed = rawPath.trim().replace(/^@/, "");
+	if (!trimmed) return undefined;
+	return path.resolve(cwd, trimmed);
+}
+
+function getActiveStartIndex(branch: SessionEntry[]): number {
 	let startIdx = 0;
 	for (let i = 0; i < branch.length; i++) {
 		const e = branch[i]!;
@@ -594,18 +695,610 @@ function evaluateAndStageMicroCompaction(
 			}
 		}
 	}
+	return startIdx;
+}
 
-	// Measure idle gap since the last assistant message on the branch
+function extractToolCallMetaMap(
+	branch: SessionEntry[],
+	startIdx: number,
+	cwd: string,
+): Map<string, ToolCallMeta> {
+	const metaMap = new Map<string, ToolCallMeta>();
+	for (let i = startIdx; i < branch.length; i++) {
+		const e = branch[i]!;
+		if (e.type !== "message") continue;
+		const msg = (e as any).message;
+		if (!msg || msg.role !== "assistant" || !Array.isArray(msg.content)) continue;
+
+		for (const block of msg.content) {
+			if (!block || typeof block !== "object" || block.type !== "toolCall") continue;
+			const id = typeof block.id === "string" ? block.id : "";
+			if (!id) continue;
+			const toolName = String(block.name ?? "tool");
+			const a =
+				block.arguments && typeof block.arguments === "object"
+					? (block.arguments as Record<string, unknown>)
+					: {};
+			const rawPath = a.path ?? a.file_path;
+			const keyArg =
+				rawPath ?? a.command ?? a.pattern ?? a.query ?? a.url ?? a.action ?? a.code ?? "";
+			const argsSummary = keyArg ? singleLinePreview(String(keyArg), 80) : "";
+
+			let readAbsPath: string | undefined;
+			let readOffset: number | undefined;
+			let readLimit: number | undefined;
+			if (toolName === "read") {
+				readAbsPath = normalizeReadPath(rawPath, cwd);
+				if (typeof a.offset === "number" && Number.isFinite(a.offset)) {
+					readOffset = a.offset;
+				}
+				if (typeof a.limit === "number" && Number.isFinite(a.limit)) {
+					readLimit = a.limit;
+				}
+			}
+
+			metaMap.set(id, {
+				toolCallId: id,
+				toolName,
+				argsSummary,
+				readAbsPath,
+				readOffset,
+				readLimit,
+			});
+		}
+	}
+	return metaMap;
+}
+
+function extractRawToolResultText(msg: any): { rawText: string; hasImage: boolean } {
+	const rawText = Array.isArray(msg?.content)
+		? msg.content
+				.filter((c: any) => c?.type === "text" && typeof c.text === "string")
+				.map((c: any) => c.text)
+				.join("\n")
+		: typeof msg?.content === "string"
+			? msg.content
+			: "";
+	const hasImage =
+		Array.isArray(msg?.content) && msg.content.some((c: any) => c?.type === "image");
+	return { rawText, hasImage };
+}
+
+function isReadOutputTruncated(rawText: string): boolean {
+	return /\[\d+ more lines in file\. Use offset=\d+ to continue\.\]\s*$/.test(rawText);
+}
+
+/**
+ * Check if an earlier uncompacted `read` toolResult in the active branch already holds
+ * the EXACT same file text for `absPath`.
+ * Because we compare `prevRawText === newText` verbatim, any external file edit by the user
+ * produces different text and will NEVER be suppressed.
+ */
+function findIdenticalActiveRead(
+	ctx: ExtensionContext,
+	currentToolCallId: string,
+	absPath: string,
+	newText: string,
+): { seq: number } | undefined {
+	const branch = ctx.sessionManager.getBranch();
+	const parsed = indexBranchEntries(
+		branch,
+		ctx.sessionManager.getSessionId(),
+		ctx.sessionManager.getSessionFile(),
+	);
+	const seqById = new Map<string, number>();
+	for (const item of parsed.entries) {
+		seqById.set(item.id, item.seq);
+	}
+
+	const startIdx = getActiveStartIndex(branch);
+	const metaMap = extractToolCallMetaMap(branch, startIdx, ctx.cwd);
+
+	for (let i = startIdx; i < branch.length; i++) {
+		const e = branch[i]!;
+		if (e.type !== "message") continue;
+		const msg = (e as any).message;
+		if (!msg || msg.role !== "toolResult" || msg.isError) continue;
+		if (String(msg.toolName ?? "") !== "read") continue;
+
+		const callId = String(msg.toolCallId ?? "");
+		if (!callId || callId === currentToolCallId) continue;
+		if (pinnedEditsByCallId.has(callId)) continue;
+
+		const meta = metaMap.get(callId);
+		if (!meta?.readAbsPath || meta.readAbsPath !== absPath) continue;
+
+		const { rawText } = extractRawToolResultText(msg);
+		if (
+			!rawText ||
+			rawText.startsWith(MICRO_COMPACTED_SENTINEL) ||
+			rawText.startsWith(UNCHANGED_READ_SENTINEL)
+		) {
+			continue;
+		}
+
+		if (rawText === newText) {
+			return { seq: seqById.get(e.id) ?? i + 1 };
+		}
+	}
+	return undefined;
+}
+
+/**
+ * Resolve the configured lightweight model (`fastModel`) for smart workspace window selection.
+ */
+function resolveFastJudgeModel(
+	pi: ExtensionAPI,
+	ctx: ExtensionContext,
+	config: MicroCompactionConfig,
+): Model<Api> | undefined {
+	const projectSettings = readSettingsFile(path.join(ctx.cwd, ".pi", "settings.json"));
+	const globalSettings = readSettingsFile(path.join(getAgentDir(), "settings.json"));
+
+	const rawFlagFast = pi.getFlag("fast-model");
+	const rawFlagCompact = pi.getFlag("compact-model");
+	const candidates = [
+		config.model,
+		typeof rawFlagFast === "string" ? rawFlagFast : undefined,
+		typeof rawFlagCompact === "string" ? rawFlagCompact : undefined,
+		process.env.PI_FAST_MODEL,
+		typeof projectSettings?.fastModel === "string" ? projectSettings.fastModel : undefined,
+		typeof projectSettings?.compaction?.model === "string"
+			? projectSettings.compaction.model
+			: undefined,
+		typeof globalSettings?.fastModel === "string" ? globalSettings.fastModel : undefined,
+		typeof globalSettings?.compaction?.model === "string"
+			? globalSettings.compaction.model
+			: undefined,
+	]
+		.map((s) => (typeof s === "string" ? s.trim() : ""))
+		.filter(Boolean);
+
+	if (candidates.length === 0) return undefined;
+
+	const available = ctx.modelRegistry.getAvailable();
+	const allModels = ctx.modelRegistry.getAll();
+	const thinkingSuffixes = new Set([
+		"off",
+		"minimal",
+		"low",
+		"medium",
+		"high",
+		"xhigh",
+		"max",
+	]);
+
+	for (const rawSpec of candidates) {
+		let spec = rawSpec;
+		const colonIdx = spec.lastIndexOf(":");
+		if (colonIdx > 0 && thinkingSuffixes.has(spec.slice(colonIdx + 1).toLowerCase())) {
+			spec = spec.slice(0, colonIdx);
+		}
+
+		let matched: Model<Api> | undefined;
+		const slashIdx = spec.indexOf("/");
+		if (slashIdx > 0) {
+			const provider = spec.slice(0, slashIdx).trim();
+			const modelId = spec.slice(slashIdx + 1).trim();
+			matched =
+				ctx.modelRegistry.find(provider, modelId) ??
+				available.find(
+					(m) =>
+						m.provider.toLowerCase() === provider.toLowerCase() &&
+						m.id.toLowerCase() === modelId.toLowerCase(),
+				) ??
+				allModels.find(
+					(m) =>
+						m.provider.toLowerCase() === provider.toLowerCase() &&
+						m.id.toLowerCase() === modelId.toLowerCase(),
+				) ??
+				available.find(
+					(m) =>
+						m.provider.toLowerCase() === provider.toLowerCase() &&
+						m.id.toLowerCase().endsWith(`/${modelId.toLowerCase()}`),
+				);
+		} else {
+			const lower = spec.toLowerCase();
+			matched =
+				available.find((m) => m.id.toLowerCase() === lower) ??
+				allModels.find((m) => m.id.toLowerCase() === lower) ??
+				available.find(
+					(m) =>
+						m.id.toLowerCase().includes(lower) ||
+						`${m.provider}/${m.id}`.toLowerCase().includes(lower),
+				);
+		}
+
+		if (matched && ctx.modelRegistry.hasConfiguredAuth(matched)) {
+			return matched;
+		}
+	}
+
+	return undefined;
+}
+
+/**
+ * Estimate active token footprint of each branch entry so Position-Aware Cache ROI knows
+ * accurately how much cached prefix sits AFTER any candidate index.
+ */
+function computeBranchActiveTokens(branch: SessionEntry[], startIdx: number): number[] {
+	const tokens = new Array<number>(branch.length).fill(0);
+	for (let i = startIdx; i < branch.length; i++) {
+		const e = branch[i]!;
+		if (e.type === "custom" || e.type === "session_info" || e.type === "label") {
+			tokens[i] = 0;
+			continue;
+		}
+		if (e.type === "message") {
+			const msg = (e as any).message;
+			if (msg?.role === "toolResult" && typeof msg.toolCallId === "string") {
+				const pinned = pinnedEditsByCallId.get(msg.toolCallId);
+				if (pinned) {
+					tokens[i] = Math.ceil(pinned.replacementText.length / 3.2);
+					continue;
+				}
+				const { rawText, hasImage } = extractRawToolResultText(msg);
+				tokens[i] =
+					Math.ceil(rawText.length / 3.2) + (hasImage ? ESTIMATED_IMAGE_TOKENS : 0);
+				continue;
+			}
+		}
+		const { text } = extractEntryContent(e);
+		tokens[i] = Math.ceil(text.length / 3.2);
+	}
+	return tokens;
+}
+
+/**
+ * Position-Aware Suffix Cache ROI Optimizer.
+ *
+ * Folding a candidate at branch index `pos` invalidates ONLY cached tokens at `>= pos`,
+ * leaving `0 .. pos - 1` 100% cache-hit intact. Thus folding near the tail costs almost
+ * nothing, whereas folding at the very beginning behind 70k cached tokens incurs a steep
+ * one-time cache-miss penalty.
+ *
+ * Scans all suffix cut points `i` over `candidatesToClose` (sorted by `branchIdx` ascending)
+ * and picks the suffix `candidatesToClose.slice(bestIdx)` maximizing net equivalent input
+ * token savings across `(1 + expectedFutureTurns)` requests.
+ */
+function optimizeSuffixCacheRoi(
+	candidatesToClose: CandidateWindow[],
+	entryActiveTokens: number[],
+	lastCachedIdx: number,
+	ctx: ExtensionContext,
+	config: MicroCompactionConfig,
+	options: { bypassCacheCost: boolean; hardClearThresholdTokens: number },
+): {
+	accepted: CandidateWindow[];
+	bestNetGain: number;
+	totalCandidateTokens: number;
+	usedHardCap: boolean;
+} {
+	if (candidatesToClose.length === 0) {
+		return { accepted: [], bestNetGain: 0, totalCandidateTokens: 0, usedHardCap: false };
+	}
+
+	const sorted = [...candidatesToClose].sort((a, b) => a.branchIdx - b.branchIdx);
+	const totalCandidateTokens = sorted.reduce((acc, c) => acc + c.savedTokens, 0);
+
+	if (options.bypassCacheCost || lastCachedIdx < 0) {
+		return {
+			accepted: sorted,
+			bestNetGain: totalCandidateTokens,
+			totalCandidateTokens,
+			usedHardCap: false,
+		};
+	}
+
+	// Derive provider cache economics from active model pricing when available
+	let cacheReadRatio = 0.1;
+	let cacheWriteRatio = 1.0;
+	const cost = ctx.model?.cost;
+	if (
+		cost &&
+		typeof cost.input === "number" &&
+		cost.input > 0 &&
+		typeof cost.cacheRead === "number" &&
+		cost.cacheRead > 0 &&
+		cost.cacheRead < cost.input
+	) {
+		cacheReadRatio = Math.min(0.5, Math.max(0.02, cost.cacheRead / cost.input));
+		if (typeof cost.cacheWrite === "number" && cost.cacheWrite >= cost.input) {
+			cacheWriteRatio = Math.min(1.5, cost.cacheWrite / cost.input);
+		}
+	}
+
+	// Suffix sum of active cached tokens up to `lastCachedIdx`
+	const suffixCachedTokens = new Array<number>(entryActiveTokens.length + 1).fill(0);
+	const clampedLastCached = Math.min(lastCachedIdx, entryActiveTokens.length - 1);
+	for (let idx = clampedLastCached; idx >= 0; idx--) {
+		suffixCachedTokens[idx] = suffixCachedTokens[idx + 1]! + (entryActiveTokens[idx] ?? 0);
+	}
+
+	const futureTurns = config.expectedFutureTurns;
+	const cachedSavedWeight = (1 + futureTurns) * cacheReadRatio;
+	const uncachedSavedWeight = cacheWriteRatio + futureTurns * cacheReadRatio;
+	const invalidationPenaltyWeight = Math.max(0.1, cacheWriteRatio - cacheReadRatio);
+
+	let runningCachedSaved = 0;
+	let runningUncachedSaved = 0;
+	let bestNetGain = Number.NEGATIVE_INFINITY;
+	let bestStartIdx = -1;
+
+	for (let i = sorted.length - 1; i >= 0; i--) {
+		const c = sorted[i]!;
+		if (c.branchIdx <= clampedLastCached) {
+			runningCachedSaved += c.savedTokens;
+		} else {
+			runningUncachedSaved += c.savedTokens;
+		}
+
+		const pos = c.branchIdx;
+		const totalCachedFromPos =
+			pos <= clampedLastCached ? (suffixCachedTokens[pos] ?? 0) : 0;
+		const keptCachedRewritten = Math.max(0, totalCachedFromPos - runningCachedSaved);
+
+		const netGain =
+			cachedSavedWeight * runningCachedSaved +
+			uncachedSavedWeight * runningUncachedSaved -
+			invalidationPenaltyWeight * keptCachedRewritten;
+
+		// Prefer higher net gain; break ties by folding more bloat (earlier `i`)
+		if (netGain >= bestNetGain - 1e-6) {
+			bestNetGain = netGain;
+			bestStartIdx = i;
+		}
+	}
+
+	if (bestStartIdx >= 0 && bestNetGain >= config.minNetGainTokens) {
+		return {
+			accepted: sorted.slice(bestStartIdx),
+			bestNetGain: Math.round(bestNetGain),
+			totalCandidateTokens,
+			usedHardCap: false,
+		};
+	}
+
+	// Context-rot safety valve if total stale bloat exceeds hard cap
+	if (totalCandidateTokens >= options.hardClearThresholdTokens) {
+		return {
+			accepted: sorted,
+			bestNetGain: Math.round(bestNetGain),
+			totalCandidateTokens,
+			usedHardCap: true,
+		};
+	}
+
+	return {
+		accepted: [],
+		bestNetGain: Math.round(bestNetGain),
+		totalCandidateTokens,
+		usedHardCap: false,
+	};
+}
+
+/**
+ * Ask `fastModel` to inspect a compact Workspace Tab-Bar summary of open tool windows and
+ * decide which windows are noisy/expired vs needed for the user's current request.
+ */
+async function selectWindowsWithFastModel(
+	judgeModel: Model<Api>,
+	ctx: ExtensionContext,
+	candidates: CandidateWindow[],
+	recentUserPrompts: string[],
+	latestUserPrompt: string,
+	signal?: AbortSignal,
+): Promise<{ closeSeqs: Set<number>; modelLabel: string } | undefined> {
+	if (candidates.length === 0) {
+		return { closeSeqs: new Set(), modelLabel: `${judgeModel.provider}/${judgeModel.id}` };
+	}
+
+	const controller = new AbortController();
+	const timer = setTimeout(() => controller.abort(), SMART_JUDGE_TIMEOUT_MS);
+	const onParentAbort = () => controller.abort();
+	if (signal) {
+		if (signal.aborted) {
+			clearTimeout(timer);
+			return undefined;
+		}
+		signal.addEventListener("abort", onParentAbort, { once: true });
+	}
+
+	const shortModel = judgeModel.id.split("/").pop() ?? judgeModel.id;
+	if ((ctx as any).hasUI !== false) {
+		ctx.ui?.setWorkingMessage?.(
+			`🧹 正在使用 ${shortModel} 智能整理工作区窗口 (${candidates.length} 个候选)...`,
+		);
+		ctx.ui?.setStatus?.("recall-smart", `🧹 整理窗口 (${shortModel})...`);
+	}
+
+	try {
+		const historySection =
+			recentUserPrompts.length > 0
+				? recentUserPrompts
+						.map((p, idx) => `  ${idx + 1}. ${singleLinePreview(p, 260)}`)
+						.join("\n")
+				: "  (none)";
+
+		const windowCards = candidates.map((w) => {
+			const title = w.argsSummary ? `${w.toolName}(${w.argsSummary})` : w.toolName;
+			return [
+				`<window seq="${w.seq}" tool="${title}" tokens="${w.savedTokens}" lines="${w.lineCount}" user_turns_ago="${w.userTurnsAgo}" tool_steps_ago="${w.stepsAgo}">`,
+				`[Head] ${w.headPreview}`,
+				`[Tail] ${w.tailPreview}`,
+				`</window>`,
+			].join("\n");
+		});
+
+		const systemPrompt = [
+			"You are a fast Workspace Window Manager for a coding agent.",
+			"Decide which open tool-output windows in the agent's context can be folded (closed) vs kept fully open, just like a developer periodically closing unneeded editor tabs and terminal logs.",
+			"Important: Folding a window is NON-DESTRUCTIVE (it keeps head/tail lines and a `#seq` handle so the main model can recall it if unexpectedly needed).",
+			"",
+			"FOLD (`close`) windows that are:",
+			"- Exploratory search/listing outputs (`find`, `grep`, `ls`, `web_search`, `web_fetch`, directory scans) whose target has already been located or answered.",
+			"- Verbose command/build/test logs, git diffs, or resolved error traces no longer needed verbatim.",
+			"- Source files from an earlier sub-task or investigation branch unrelated to the Current User Request.",
+			"",
+			"KEEP (`keep`) windows that are:",
+			"- Core source/config/doc files the main agent is actively editing, implementing against, or directly answering about in the Current User Request (avoid forcing an immediate re-read).",
+			"- Unresolved error outputs or data that the Current User Request asks to analyze.",
+			"",
+			'Respond with ONLY a single JSON object and no markdown prose: {"cluttered": true|false, "close": [<seq numbers>], "keep": [<seq numbers>]}',
+		].join("\n");
+
+		const userContent = [
+			`Recent user prompts:\n${historySection}`,
+			"",
+			`Current User Request:\n${(latestUserPrompt || "(continuing current task)").slice(0, 1200)}`,
+			"",
+			`Open tool-output windows (${candidates.length}):`,
+			windowCards.join("\n\n"),
+		].join("\n");
+
+		const response = await ctx.modelRegistry
+			.streamSimple(
+				judgeModel,
+				{
+					systemPrompt,
+					messages: [
+						{
+							role: "user",
+							content: [{ type: "text", text: userContent }],
+							timestamp: Date.now(),
+						},
+					],
+				},
+				{
+					reasoning: "off",
+					maxTokens: 400,
+					signal: controller.signal,
+				},
+			)
+			.result();
+
+		if (response.stopReason === "error" || response.stopReason === "aborted") {
+			return undefined;
+		}
+
+		const outText = Array.isArray(response.content)
+			? response.content
+					.filter((b: any) => b?.type === "text" && typeof b.text === "string")
+					.map((b: any) => b.text)
+					.join("\n")
+			: "";
+
+		const jsonMatch = outText.match(/\{[\s\S]*\}/);
+		if (!jsonMatch) return undefined;
+
+		const parsed = JSON.parse(jsonMatch[0]);
+		const validSeqs = new Set(candidates.map((c) => c.seq));
+		const closeSeqs = new Set<number>();
+
+		if (Array.isArray(parsed?.close)) {
+			for (const item of parsed.close) {
+				const num = Number(item);
+				if (Number.isInteger(num) && validSeqs.has(num)) {
+					closeSeqs.add(num);
+				}
+			}
+		}
+
+		return {
+			closeSeqs,
+			modelLabel: `${judgeModel.provider}/${judgeModel.id}`,
+		};
+	} catch {
+		return undefined;
+	} finally {
+		clearTimeout(timer);
+		if (signal) {
+			signal.removeEventListener("abort", onParentAbort);
+		}
+		if ((ctx as any).hasUI !== false) {
+			ctx.ui?.setWorkingMessage?.();
+			ctx.ui?.setStatus?.("recall-smart", undefined);
+		}
+	}
+}
+
+/**
+ * Evaluate and stage Smart Cache-Aware Micro-Compaction candidates.
+ *
+ * Modes:
+ * - `"user_turn"`: Fired in `context` (after `agent_start` spinner is already active!) whenever
+ *   a new `role: "user"` message enters the branch (covers idle prompts, mid-run `steer`, and `followUp`).
+ * - `"mid_turn"`: Zero-latency safety check during tool loops (no `fastModel` call).
+ * - `"manual"`: `/recall compact` (uses `fastModel` if available, bypasses cache cost).
+ * - `"manual_all"`: `/recall compact all` (folds every eligible candidate unconditionally).
+ */
+async function evaluateAndStageMicroCompaction(
+	pi: ExtensionAPI,
+	ctx: ExtensionContext,
+	config: MicroCompactionConfig,
+	options: {
+		mode: "user_turn" | "mid_turn" | "manual" | "manual_all";
+		latestUserPrompt?: string;
+		signal?: AbortSignal;
+	},
+): Promise<{
+	triggered: boolean;
+	reason?: string;
+	count: number;
+	keptCount: number;
+	savedChars: number;
+	savedTokensApprox: number;
+	gapMinutes: number;
+}> {
+	const { mode } = options;
+	const isManual = mode === "manual" || mode === "manual_all";
+	if (!config.enabled && !isManual) {
+		return {
+			triggered: false,
+			count: 0,
+			keptCount: 0,
+			savedChars: 0,
+			savedTokensApprox: 0,
+			gapMinutes: 0,
+		};
+	}
+
+	const branch = ctx.sessionManager.getBranch();
+	const parsed = indexBranchEntries(
+		branch,
+		ctx.sessionManager.getSessionId(),
+		ctx.sessionManager.getSessionFile(),
+	);
+	const seqById = new Map<string, number>();
+	for (const item of parsed.entries) {
+		seqById.set(item.id, item.seq);
+	}
+
+	const startIdx = getActiveStartIndex(branch);
+	const toolMetaMap = extractToolCallMetaMap(branch, startIdx, ctx.cwd);
+
+	// Find latest completed assistant step (defines the server-side cached prefix boundary)
+	let lastAssistantIdx = -1;
 	let lastAssistantTimestampMs = 0;
 	for (let i = branch.length - 1; i >= startIdx; i--) {
 		const e = branch[i]!;
-		if (e.type === "message" && (e as any).message?.role === "assistant") {
-			const msgTs = (e as any).message?.timestamp;
-			const entryTs = e.timestamp ? new Date(e.timestamp).getTime() : 0;
-			const ts = typeof msgTs === "number" && msgTs > 0 ? msgTs : entryTs;
-			if (ts > 0) {
-				lastAssistantTimestampMs = ts;
-				break;
+		if (e.type === "message") {
+			const msg = (e as any).message;
+			if (
+				msg?.role === "assistant" &&
+				msg.stopReason !== "error" &&
+				msg.stopReason !== "aborted"
+			) {
+				if (lastAssistantIdx < 0) {
+					lastAssistantIdx = i;
+				}
+				const msgTs = msg.timestamp;
+				const entryTs = e.timestamp ? new Date(e.timestamp).getTime() : 0;
+				const ts = typeof msgTs === "number" && msgTs > 0 ? msgTs : entryTs;
+				if (ts > 0) {
+					lastAssistantTimestampMs = ts;
+					break;
+				}
 			}
 		}
 	}
@@ -613,11 +1306,12 @@ function evaluateAndStageMicroCompaction(
 	const gapMinutes =
 		lastAssistantTimestampMs > 0 ? (Date.now() - lastAssistantTimestampMs) / 60000 : 0;
 
-	// Count how many assistant steps and user turns occur AFTER each branch index.
+	// Count assistant steps and user turns AFTER each branch index.
+	// Since evaluation runs in `context`, the latest user prompt is already appended to `branch`.
 	const assistantStepsAfter = new Array<number>(branch.length).fill(0);
 	const userTurnsAfter = new Array<number>(branch.length).fill(0);
 	let seenAssistantSteps = 0;
-	let seenUserTurns = mode === "turn_start" ? 1 : 0;
+	let seenUserTurns = 0;
 	for (let i = branch.length - 1; i >= startIdx; i--) {
 		assistantStepsAfter[i] = seenAssistantSteps;
 		userTurnsAfter[i] = seenUserTurns;
@@ -629,15 +1323,59 @@ function evaluateAndStageMicroCompaction(
 		}
 	}
 
-	const candidates: PinnedMicroEdit[] = [];
-	let totalSavableChars = 0;
-	let totalSavableImageTokens = 0;
-
+	// Collect all active (uncompacted) `read` snapshots to detect deterministically superseded old reads
+	const activeReads: ActiveReadSnapshot[] = [];
+	const recentUserPrompts: string[] = [];
 	for (let i = startIdx; i < branch.length; i++) {
-		// Tool results from previous completed user turns only need 1 assistant step after them;
-		// tool results inside the currently executing turn keep `keepRecentToolSteps` (6) intact.
+		const e = branch[i]!;
+		if (e.type !== "message") continue;
+		const msg = (e as any).message;
+		if (!msg) continue;
+
+		if (msg.role === "user") {
+			const { text } = extractEntryContent(e);
+			if (text.trim()) recentUserPrompts.push(text.trim());
+			continue;
+		}
+
+		if (msg.role === "toolResult" && !msg.isError && String(msg.toolName ?? "") === "read") {
+			const callId = String(msg.toolCallId ?? "");
+			if (!callId || pinnedEditsByCallId.has(callId) || parsed.microCompactedIds.has(e.id)) {
+				continue;
+			}
+			const meta = toolMetaMap.get(callId);
+			if (!meta?.readAbsPath) continue;
+			const { rawText } = extractRawToolResultText(msg);
+			if (
+				!rawText ||
+				rawText.startsWith(MICRO_COMPACTED_SENTINEL) ||
+				rawText.startsWith(UNCHANGED_READ_SENTINEL)
+			) {
+				continue;
+			}
+			const isTruncated = isReadOutputTruncated(rawText);
+			const hasRange = meta.readOffset !== undefined || meta.readLimit !== undefined;
+			const startLine = Math.max(1, Math.floor(Number(meta.readOffset) || 1));
+			const lineCount = rawText.split(/\r?\n/).length;
+			activeReads.push({
+				branchIdx: i,
+				seq: seqById.get(e.id) ?? i + 1,
+				toolCallId: callId,
+				absPath: meta.readAbsPath,
+				rawText,
+				startLine,
+				endLine: startLine + Math.max(0, lineCount - 1),
+				isFullUnboundedRead: !hasRange && !isTruncated,
+				isTruncated,
+			});
+		}
+	}
+
+	// Collect eligible open candidate windows
+	const allCandidates: CandidateWindow[] = [];
+	for (let i = startIdx; i < branch.length; i++) {
 		const minStepsToKeep =
-			force || userTurnsAfter[i]! > 0 ? 1 : config.keepRecentToolSteps;
+			isManual || userTurnsAfter[i]! > 0 ? 1 : config.keepRecentToolSteps;
 		if (assistantStepsAfter[i]! < minStepsToKeep) {
 			continue;
 		}
@@ -651,22 +1389,17 @@ function evaluateAndStageMicroCompaction(
 		const toolCallId = String(msg.toolCallId ?? "");
 		const toolName = String(msg.toolName ?? "tool");
 		if (!toolCallId || pinnedEditsByCallId.has(toolCallId)) continue;
+		if (toolName === "memory" || toolName === "todo" || toolName === "session_recall") {
+			continue;
+		}
 
-		if (toolName === "memory" || toolName === "todo") continue;
-
-		const rawText = Array.isArray(msg.content)
-			? msg.content
-					.filter((c: any) => c?.type === "text" && typeof c.text === "string")
-					.map((c: any) => c.text)
-					.join("\n")
-			: typeof msg.content === "string"
-				? msg.content
-				: "";
-
-		const hasImage =
-			Array.isArray(msg.content) && msg.content.some((c: any) => c?.type === "image");
-
-		if (rawText.startsWith(MICRO_COMPACTED_SENTINEL)) continue;
+		const { rawText, hasImage } = extractRawToolResultText(msg);
+		if (
+			rawText.startsWith(MICRO_COMPACTED_SENTINEL) ||
+			rawText.startsWith(UNCHANGED_READ_SENTINEL)
+		) {
+			continue;
+		}
 		if (!hasImage && rawText.length < config.minToolResultChars) continue;
 
 		const seq = seqById.get(e.id) ?? i + 1;
@@ -674,39 +1407,226 @@ function evaluateAndStageMicroCompaction(
 		const savedChars = Math.max(0, rawText.length - replacementText.length);
 		if (!hasImage && savedChars < 800) continue;
 
-		candidates.push({
+		const savedTokens =
+			Math.round(savedChars / 3.2) + (hasImage ? ESTIMATED_IMAGE_TOKENS : 0);
+		const lines = rawText ? rawText.split(/\r?\n/) : [];
+		const meta = toolMetaMap.get(toolCallId);
+
+		// Check if this `read` snapshot was later superseded by a fresh `read` of the same file
+		let supersededBySeq: number | undefined;
+		if (toolName === "read" && meta?.readAbsPath) {
+			const selfSnap = activeReads.find((r) => r.toolCallId === toolCallId);
+			for (const newer of activeReads) {
+				if (newer.branchIdx <= i || newer.absPath !== meta.readAbsPath) continue;
+				if (
+					newer.isFullUnboundedRead ||
+					(!newer.isTruncated &&
+						selfSnap &&
+						!selfSnap.isTruncated &&
+						newer.startLine <= selfSnap.startLine &&
+						newer.endLine >= selfSnap.endLine)
+				) {
+					supersededBySeq = newer.seq;
+				}
+			}
+		}
+
+		allCandidates.push({
 			entryId: e.id,
 			toolCallId,
 			toolName,
 			seq,
 			savedChars,
 			replacementText,
+			branchIdx: i,
+			savedTokens,
+			hasImage,
+			lineCount: lines.length,
+			argsSummary: meta?.argsSummary ?? "",
+			headPreview: singleLinePreview(lines.slice(0, 8).join("\n"), 420),
+			tailPreview: singleLinePreview(lines.slice(-6).join("\n"), 320),
+			userTurnsAgo: userTurnsAfter[i]!,
+			stepsAgo: assistantStepsAfter[i]!,
+			supersededBySeq,
 		});
-		totalSavableChars += savedChars;
-		if (hasImage) {
-			totalSavableImageTokens += ESTIMATED_IMAGE_TOKENS;
+	}
+
+	if (allCandidates.length === 0) {
+		return {
+			triggered: false,
+			count: 0,
+			keptCount: 0,
+			savedChars: 0,
+			savedTokensApprox: 0,
+			gapMinutes,
+		};
+	}
+
+	const cacheExpired =
+		mode === "user_turn" &&
+		config.cacheTtlMinutes > 0 &&
+		gapMinutes >= config.cacheTtlMinutes;
+	const bypassCacheCost = isManual || cacheExpired;
+	const lastCachedIdx = bypassCacheCost ? -1 : lastAssistantIdx;
+	const hardClearThresholdTokens =
+		mode === "mid_turn" ? config.clearAtLeastTokens * 2 : config.clearAtLeastTokens;
+	const entryActiveTokens = computeBranchActiveTokens(branch, startIdx);
+
+	// Optimistic upper-bound precheck while cache is hot:
+	// If even closing 100% of candidates cannot beat Position-Aware Cache ROI (or hard cap),
+	// skip calling `fastModel` altogether (saves latency & cost).
+	if (!bypassCacheCost) {
+		const upperBound = optimizeSuffixCacheRoi(
+			allCandidates,
+			entryActiveTokens,
+			lastCachedIdx,
+			ctx,
+			config,
+			{ bypassCacheCost: false, hardClearThresholdTokens },
+		);
+		if (upperBound.accepted.length === 0) {
+			return {
+				triggered: false,
+				count: 0,
+				keptCount: allCandidates.length,
+				savedChars: 0,
+				savedTokensApprox: 0,
+				gapMinutes,
+			};
 		}
 	}
 
-	if (candidates.length === 0) {
-		return { triggered: false, count: 0, savedChars: 0, savedTokensApprox: 0, gapMinutes };
+	// Step 1 (Semantic Layer): Decide which candidate windows SHOULD close
+	const supersededCandidates = allCandidates.filter((c) => c.supersededBySeq !== undefined);
+	const semanticPool = allCandidates.filter((c) => c.supersededBySeq === undefined);
+	const unseenSemanticCount = semanticPool.filter(
+		(c) => !judgedKeptCallIds.has(c.toolCallId),
+	).length;
+	const totalCandidateTokens = allCandidates.reduce((s, c) => s + c.savedTokens, 0);
+
+	// Avoid re-calling `fastModel` on consecutive pure-text turns when ZERO new candidate windows
+	// have appeared since the last `fastModel` judgment (unless cache TTL expired or manual `/recall compact`).
+	const hasFreshClutter = bypassCacheCost || unseenSemanticCount > 0;
+
+	const canCallFastModel =
+		config.smartSelection &&
+		mode !== "mid_turn" &&
+		mode !== "manual_all" &&
+		semanticPool.length > 0 &&
+		hasFreshClutter &&
+		(bypassCacheCost ||
+			allCandidates.length >= config.smartMinWindows ||
+			totalCandidateTokens >= config.smartTriggerTokens);
+
+	let desiredClose: CandidateWindow[] = [];
+	let judgeModelLabel: string | undefined;
+
+	if (mode === "manual_all") {
+		desiredClose = allCandidates;
+	} else if (canCallFastModel) {
+		const judgeModel = resolveFastJudgeModel(pi, ctx, config);
+		if (judgeModel) {
+			const promptForJudge =
+				options.latestUserPrompt ??
+				recentUserPrompts[recentUserPrompts.length - 1] ??
+				"";
+			const priorPrompts =
+				mode === "manual"
+					? recentUserPrompts.slice(-4)
+					: recentUserPrompts.slice(-5, -1);
+
+			const judged = await selectWindowsWithFastModel(
+				judgeModel,
+				ctx,
+				semanticPool,
+				priorPrompts,
+				promptForJudge,
+				options.signal,
+			);
+			if (judged) {
+				judgeModelLabel = judged.modelLabel;
+				for (const c of semanticPool) {
+					if (!judged.closeSeqs.has(c.seq)) {
+						judgedKeptCallIds.add(c.toolCallId);
+					} else {
+						judgedKeptCallIds.delete(c.toolCallId);
+					}
+				}
+				desiredClose = [
+					...supersededCandidates,
+					...semanticPool.filter((c) => judged.closeSeqs.has(c.seq)),
+				];
+			} else {
+				// Fallback if fastModel timed out or errored
+				desiredClose =
+					bypassCacheCost || totalCandidateTokens >= hardClearThresholdTokens
+						? allCandidates
+						: supersededCandidates;
+			}
+		} else {
+			// No `fastModel` configured -> rule-based fallback
+			desiredClose =
+				bypassCacheCost || totalCandidateTokens >= config.clearAtLeastTokens
+					? allCandidates
+					: supersededCandidates;
+		}
+	} else {
+		// `mid_turn` or smartSelection disabled or below clutter wake threshold
+		desiredClose =
+			!config.smartSelection || totalCandidateTokens >= hardClearThresholdTokens
+				? allCandidates
+				: supersededCandidates;
 	}
 
-	// Code/JSON/CJK averages ~3.2 chars per token in real BPE tokenizers
-	const estimatedSavableTokens =
-		Math.round(totalSavableChars / 3.2) + totalSavableImageTokens;
-	const cacheExpiredTrigger =
-		mode === "turn_start" && config.cacheTtlMinutes > 0 && gapMinutes >= config.cacheTtlMinutes;
-	const requiredTokens =
-		mode === "mid_turn" ? config.clearAtLeastTokens * 2 : config.clearAtLeastTokens;
-	const thresholdTrigger = estimatedSavableTokens >= requiredTokens;
-
-	if (!force && !cacheExpiredTrigger && !thresholdTrigger) {
-		return { triggered: false, count: 0, savedChars: 0, savedTokensApprox: 0, gapMinutes };
+	if (desiredClose.length === 0) {
+		return {
+			triggered: false,
+			count: 0,
+			keptCount: allCandidates.length,
+			savedChars: 0,
+			savedTokensApprox: 0,
+			gapMinutes,
+		};
 	}
 
-	for (const c of candidates) {
-		pinnedEditsByCallId.set(c.toolCallId, c);
+	// Step 2 (Cache Economics Layer): Apply Position-Aware Suffix Cache ROI
+	const roi = optimizeSuffixCacheRoi(
+		desiredClose,
+		entryActiveTokens,
+		lastCachedIdx,
+		ctx,
+		config,
+		{ bypassCacheCost, hardClearThresholdTokens },
+	);
+
+	if (roi.accepted.length === 0) {
+		return {
+			triggered: false,
+			count: 0,
+			keptCount: allCandidates.length,
+			savedChars: 0,
+			savedTokensApprox: 0,
+			gapMinutes,
+		};
+	}
+
+	let savedChars = 0;
+	let savedTokensApprox = 0;
+	const editsToPersist: PinnedMicroEdit[] = [];
+
+	for (const c of roi.accepted) {
+		const edit: PinnedMicroEdit = {
+			entryId: c.entryId,
+			toolCallId: c.toolCallId,
+			toolName: c.toolName,
+			seq: c.seq,
+			savedChars: c.savedChars,
+			replacementText: c.replacementText,
+		};
+		pinnedEditsByCallId.set(edit.toolCallId, edit);
+		editsToPersist.push(edit);
+		savedChars += c.savedChars;
+		savedTokensApprox += c.savedTokens;
 	}
 
 	// Persist in a `custom` entry (`session_recall_microcompact`) so:
@@ -715,21 +1635,26 @@ function evaluateAndStageMicroCompaction(
 	//    invalidate `usageEntryIndex` in Pi's `estimateProjectedContextTokens()`, so the footer
 	//    ALWAYS displays the real LLM API `usage.totalTokens` without jumping to `chars/4` (100k) and back!
 	pi.appendEntry<PersistedMicroCompactData>(CUSTOM_MICROCOMPACT_TYPE, {
-		edits: candidates,
+		edits: editsToPersist,
 	});
 
-	const reason = force
-		? "manual"
-		: cacheExpiredTrigger
-			? `cache_ttl_expired (${gapMinutes.toFixed(1)}m >= ${config.cacheTtlMinutes}m)`
-			: `threshold_exceeded (~${estimatedSavableTokens.toLocaleString()} tokens >= ${config.clearAtLeastTokens.toLocaleString()})`;
+	const keptCount = Math.max(0, allCandidates.length - roi.accepted.length);
+	const smartTag = judgeModelLabel ? `smart:${judgeModelLabel.split("/").pop()}` : "rule";
+	const reason = isManual
+		? `manual (${smartTag})`
+		: cacheExpired
+			? `cache_ttl_expired (${gapMinutes.toFixed(1)}m >= ${config.cacheTtlMinutes}m, ${smartTag})`
+			: roi.usedHardCap
+				? `context_rot_cap (~${savedTokensApprox.toLocaleString()}t, ${smartTag})`
+				: `position_roi (+${roi.bestNetGain.toLocaleString()} net tokens, ${smartTag})`;
 
 	return {
 		triggered: true,
 		reason,
-		count: candidates.length,
-		savedChars: totalSavableChars,
-		savedTokensApprox: estimatedSavableTokens,
+		count: editsToPersist.length,
+		keptCount,
+		savedChars,
+		savedTokensApprox,
 		gapMinutes,
 	};
 }
@@ -1379,15 +2304,105 @@ export default function sessionRecallExtension(pi: ExtensionAPI): void {
 		},
 	});
 
-	// 2. Apply pinned micro-compaction edits in `context` BEFORE the LLM request is sent.
-	//    Because these edits are applied before the LLM call (and persisted via a `custom` entry
-	//    rather than a post-turn `context_edit`), the LLM's `assistant.usage.totalTokens` in the
-	//    footer is always the 100% accurate real API token count and never bounces!
-	pi.on("context", async (event, ctx) => {
-		ensureHydratedFromBranch(ctx.sessionManager.getBranch(), ctx.sessionManager.getSessionId());
-		// Emergency mid-turn circuit breaker: only triggers if a single turn accumulates >= 2x threshold (60k tokens)
+	// 1b. Zero-Cache-Cost Duplicate Read Interceptor:
+	//     Suppresses re-emitting an identical `read` output when the exact same file text is already
+	//     open in active context. Because comparison checks verbatim `newText === prevRawText`, any
+	//     external file modification by the user immediately passes through in full.
+	pi.on("tool_result", async (event, ctx) => {
+		if (event.toolName !== "read" || event.isError || event.parentToolCallId) return;
 		const mcConfig = resolveMicroCompactionConfig(ctx.cwd);
-		evaluateAndStageMicroCompaction(pi, ctx, mcConfig, "mid_turn");
+		if (!mcConfig.enabled || !mcConfig.deduplicateReads) return;
+
+		if (Array.isArray(event.content) && event.content.some((c: any) => c?.type === "image")) {
+			return;
+		}
+		const newText = Array.isArray(event.content)
+			? event.content
+					.filter((c: any) => c?.type === "text" && typeof c.text === "string")
+					.map((c: any) => c.text)
+					.join("\n")
+			: "";
+		if (
+			newText.length < MIN_DEDUP_READ_CHARS ||
+			newText.startsWith(MICRO_COMPACTED_SENTINEL) ||
+			newText.startsWith(UNCHANGED_READ_SENTINEL)
+		) {
+			return;
+		}
+
+		const inputObj =
+			event.input && typeof event.input === "object"
+				? (event.input as Record<string, unknown>)
+				: {};
+		const rawPath = inputObj.path ?? inputObj.file_path;
+		const absPath = normalizeReadPath(rawPath, ctx.cwd);
+		if (!absPath) return;
+
+		const dup = findIdenticalActiveRead(ctx, event.toolCallId, absPath, newText);
+		if (!dup) return;
+
+		deduplicatedReadCount++;
+		const relPath = path.relative(ctx.cwd, absPath);
+		const displayPath = relPath && !relPath.startsWith("..") ? relPath : absPath;
+		const lineCount = newText.split(/\r?\n/).length;
+
+		return {
+			content: [
+				{
+					type: "text",
+					text: `${UNCHANGED_READ_SENTINEL} at #${dup.seq} (${displayPath}, ${lineCount} lines). Refer to #${dup.seq} above directly.]`,
+				},
+			],
+			details: {
+				...(event.details && typeof event.details === "object" ? event.details : {}),
+				truncation: undefined,
+				deduplicatedFromSeq: dup.seq,
+			},
+		};
+	});
+
+	// 2. Evaluate & apply Smart Cache-Aware Workspace Window Management in `context`
+	//    (AFTER `agent_start`, so the user's message is already rendered on screen and the
+	//    working spinner / breathing animation starts with 0ms delay!).
+	//    Covers normal idle prompts, mid-run `steer` interrupts, and queued `followUp` messages uniformly.
+	pi.on("context", async (event, ctx) => {
+		const branch = ctx.sessionManager.getBranch();
+		ensureHydratedFromBranch(branch, ctx.sessionManager.getSessionId());
+		const mcConfig = resolveMicroCompactionConfig(ctx.cwd);
+
+		let latestUserEntry: SessionEntry | undefined;
+		for (let i = branch.length - 1; i >= 0; i--) {
+			const e = branch[i]!;
+			if (e.type === "message" && (e as any).message?.role === "user") {
+				latestUserEntry = e;
+				break;
+			}
+		}
+
+		if (latestUserEntry && latestUserEntry.id !== lastEvaluatedUserEntryId) {
+			lastEvaluatedUserEntryId = latestUserEntry.id;
+			const { text: latestPrompt } = extractEntryContent(latestUserEntry);
+			const mcRes = await evaluateAndStageMicroCompaction(pi, ctx, mcConfig, {
+				mode: "user_turn",
+				latestUserPrompt: latestPrompt,
+				signal: ctx.signal,
+			});
+			if (mcRes.triggered) {
+				const keptBadge =
+					mcRes.keptCount > 0 ? `，保留 ${mcRes.keptCount} 个活跃窗口` : "";
+				ctx.ui.notify(
+					`🧹 已智能整理 ${mcRes.count} 个旧工具窗口${keptBadge} (释放 ~${mcRes.savedTokensApprox.toLocaleString()} tokens，${mcRes.reason})`,
+					"info",
+				);
+			}
+		} else {
+			// Standard mid-turn tool loop safety check (zero LLM latency)
+			await evaluateAndStageMicroCompaction(pi, ctx, mcConfig, {
+				mode: "mid_turn",
+				signal: ctx.signal,
+			});
+		}
+
 		if (pinnedEditsByCallId.size === 0) return;
 
 		const messages = event.messages;
@@ -1419,18 +2434,9 @@ export default function sessionRecallExtension(pi: ExtensionAPI): void {
 		return { messages: nextMessages };
 	});
 
-	// 3. Prompt-Cache Safe `before_agent_start`:
-	//    - Evaluates Cache-Aware Micro-Compaction (Time-Based >= cacheTtlMinutes OR Threshold >= clearAtLeastTokens)
-	//    - Injects memoized `<compacted_history_recall>` and `<project_session_continuity>` into systemPrompt
+	// 3. Prompt-Cache Safe `before_agent_start` (0ms synchronous memory lookup, no network wait!):
+	//    Injects memoized `<compacted_history_recall>` and `<project_session_continuity>` into systemPrompt
 	pi.on("before_agent_start", async (event, ctx) => {
-		const mcConfig = resolveMicroCompactionConfig(ctx.cwd);
-		const mcResult = evaluateAndStageMicroCompaction(pi, ctx, mcConfig, "turn_start");
-		if (mcResult.triggered) {
-			ctx.ui.notify(
-				`🧹 已自动微压缩 ${mcResult.count} 条旧工具输出 (预计节省 ~${mcResult.savedTokensApprox.toLocaleString()} tokens，触发原因: ${mcResult.reason}，原文可通过 session_recall 无损查阅)`,
-				"info",
-			);
-		}
 
 		// Step B: Memoized System Prompt appendix (100% static per sessionId + compactionId)
 		const currentInfo = getCurrentSessionBranchInfo(ctx);
@@ -1490,28 +2496,47 @@ export default function sessionRecallExtension(pi: ExtensionAPI): void {
 		};
 	});
 
-	pi.on("session_tree", async () => {
+	const syncLatestUserEntryId = (ctx: ExtensionContext) => {
+		lastEvaluatedUserEntryId = "";
+		const branch = ctx.sessionManager.getBranch();
+		for (let i = branch.length - 1; i >= 0; i--) {
+			const e = branch[i]!;
+			if (e.type === "message" && (e as any).message?.role === "user") {
+				lastEvaluatedUserEntryId = e.id;
+				break;
+			}
+		}
+	};
+
+	pi.on("session_tree", async (_event, ctx) => {
 		promptAppendixCache.clear();
 		pinnedEditsByCallId.clear();
+		judgedKeptCallIds.clear();
 		hydratedSessionKey = "";
+		syncLatestUserEntryId(ctx);
 	});
-	pi.on("session_start", async () => {
+	pi.on("session_start", async (_event, ctx) => {
 		promptAppendixCache.clear();
 		pinnedEditsByCallId.clear();
+		judgedKeptCallIds.clear();
 		hydratedSessionKey = "";
+		deduplicatedReadCount = 0;
+		syncLatestUserEntryId(ctx);
 	});
 
-	// 4. Register `/recall` command for status, custom TTL configuration, and manual micro-compaction
+	// 4. Register `/recall` command for status, smart mode, custom TTL configuration, and manual cleanup
 	pi.registerCommand("recall", {
 		description:
-			"查看历史回溯与微压缩状态，或设置缓存过期微压缩时间 (/recall [status | ttl <分钟> | compact | on | off])",
+			"查看历史回溯与智能窗口微压缩状态 (/recall [status | smart [on|off] | ttl <分钟> | compact [all] | on | off])",
 		getArgumentCompletions: (prefix: string) => {
 			const items = [
-				{ value: "status", label: "status — 查看当前回溯索引与微压缩配置状态" },
-				{ value: "ttl 6", label: "ttl 6 — 设置空闲 6 分钟（缓存过期后）自动微压缩旧工具输出 (默认)" },
-				{ value: "ttl 10", label: "ttl 10 — 设置空闲 10 分钟自动微压缩旧工具输出" },
-				{ value: "ttl 30", label: "ttl 30 — 设置空闲 30 分钟自动微压缩旧工具输出" },
-				{ value: "compact", label: "compact — 立即手动微压缩早期超大工具输出" },
+				{ value: "status", label: "status — 查看当前回溯索引、智能窗口管理与微压缩状态" },
+				{ value: "smart on", label: "smart on — 开启 fastModel 智能窗口筛选 (默认)" },
+				{ value: "smart off", label: "smart off — 关闭 fastModel 筛选，仅使用位置缓存回本规则" },
+				{ value: "ttl 6", label: "ttl 6 — 设置空闲 6 分钟（缓存过期后）自动整理窗口 (默认)" },
+				{ value: "ttl 35", label: "ttl 35 — 设置空闲 35 分钟自动整理窗口" },
+				{ value: "compact", label: "compact — 立即用 fastModel 智能整理无关旧窗口" },
+				{ value: "compact all", label: "compact all — 强制折叠全部候选旧工具窗口" },
 				{ value: "on", label: "on — 开启自动缓存感知微压缩" },
 				{ value: "off", label: "off — 关闭自动缓存感知微压缩" },
 			];
@@ -1520,16 +2545,47 @@ export default function sessionRecallExtension(pi: ExtensionAPI): void {
 		},
 		handler: async (args, ctx) => {
 			const raw = args.trim();
+			const lower = raw.toLowerCase();
 			const globalSettingsPath = path.join(getAgentDir(), "settings.json");
 			const config = resolveMicroCompactionConfig(ctx.cwd);
 
+			// `/recall smart [on|off]`
+			if (lower === "smart" || lower.startsWith("smart ")) {
+				const sub = lower.slice(5).trim();
+				const judge = resolveFastJudgeModel(pi, ctx, config);
+				const judgeLabel = judge ? `${judge.provider}/${judge.id}` : "未配置 fastModel";
+				if (sub !== "on" && sub !== "off") {
+					ctx.ui.notify(
+						`当前智能窗口筛选: ${config.smartSelection ? "开启" : "关闭"} (模型: ${judgeLabel}，用法: /recall smart on|off)`,
+						"info",
+					);
+					return;
+				}
+				const nextSmart = sub === "on";
+				await updateSettingsFile(globalSettingsPath, (data) => {
+					const mc =
+						typeof data.microCompaction === "object" && data.microCompaction
+							? data.microCompaction
+							: {};
+					mc.smartSelection = nextSmart;
+					data.microCompaction = mc;
+				});
+				ctx.ui.notify(
+					nextSmart
+						? `✅ 已开启 fastModel 智能窗口筛选 (${judgeLabel})`
+						: "⏸️ 已关闭 fastModel 智能窗口筛选（保留位置感知缓存回本规则与重复读取去重）",
+					"info",
+				);
+				return;
+			}
+
 			// `/recall ttl <minutes>`
-			if (raw.toLowerCase().startsWith("ttl")) {
+			if (lower.startsWith("ttl")) {
 				const numStr = raw.slice(3).trim();
 				const minutes = Number(numStr);
 				if (!numStr || Number.isNaN(minutes) || minutes < 0) {
 					ctx.ui.notify(
-						`当前缓存过期微压缩时间: ${config.cacheTtlMinutes} 分钟（用法: /recall ttl <分钟>，如 /recall ttl 6）`,
+						`当前缓存过期整理时间: ${config.cacheTtlMinutes} 分钟（用法: /recall ttl <分钟>，如 /recall ttl 6）`,
 						"info",
 					);
 					return;
@@ -1541,16 +2597,16 @@ export default function sessionRecallExtension(pi: ExtensionAPI): void {
 				});
 				ctx.ui.notify(
 					minutes === 0
-						? "✅ 已设置 cacheTtlMinutes = 0（关闭按空闲时间触发，仅在旧工具输出累计超 30k tokens 时触发）"
-						: `✅ 已将缓存过期微压缩时间设为 ${minutes} 分钟（空闲超过 ${minutes} 分钟发消息时自动清理旧大工具输出）`,
+						? "✅ 已设置 cacheTtlMinutes = 0（关闭按空闲时间触发，仅按位置缓存回本 ROI 触发）"
+						: `✅ 已将缓存过期整理时间设为 ${minutes} 分钟（空闲超过 ${minutes} 分钟发消息时自动智能整理旧窗口）`,
 					"info",
 				);
 				return;
 			}
 
 			// `/recall on` / `/recall off`
-			if (raw.toLowerCase() === "on" || raw.toLowerCase() === "off") {
-				const nextEnabled = raw.toLowerCase() === "on";
+			if (lower === "on" || lower === "off") {
+				const nextEnabled = lower === "on";
 				await updateSettingsFile(globalSettingsPath, (data) => {
 					const mc = typeof data.microCompaction === "object" && data.microCompaction ? data.microCompaction : {};
 					mc.enabled = nextEnabled;
@@ -1558,21 +2614,31 @@ export default function sessionRecallExtension(pi: ExtensionAPI): void {
 				});
 				ctx.ui.notify(
 					nextEnabled
-						? `✅ 已开启自动缓存感知微压缩 (默认空闲 TTL: ${config.cacheTtlMinutes} 分钟)`
-						: "⏸️ 已关闭自动缓存感知微压缩",
+						? `✅ 已开启智能缓存感知微压缩 (TTL: ${config.cacheTtlMinutes} 分钟)`
+						: "⏸️ 已关闭自动微压缩",
 					"info",
 				);
 				return;
 			}
 
-			// `/recall compact`
-			if (raw.toLowerCase() === "compact") {
-				const res = evaluateAndStageMicroCompaction(pi, ctx, config, "manual");
+			// `/recall compact [all|force]`
+			if (lower === "compact" || lower.startsWith("compact ")) {
+				const sub = lower.slice(7).trim();
+				const forceAll = sub === "all" || sub === "force";
+				const res = await evaluateAndStageMicroCompaction(pi, ctx, config, {
+					mode: forceAll ? "manual_all" : "manual",
+				});
 				if (!res.triggered) {
-					ctx.ui.notify("当前没有需要微压缩的超大旧工具输出（上下文已处于精简状态）", "info");
-				} else {
 					ctx.ui.notify(
-						`🧹 已手动微压缩 ${res.count} 条旧工具输出，预计释放 ~${res.savedTokensApprox.toLocaleString()} tokens（下一轮请求自动生效，原文仍可通过 session_recall 查阅）`,
+						res.keptCount > 0
+							? `✨ fastModel 评估认为当前打开的 ${res.keptCount} 个窗口仍对当前工作有用，无需折叠（如需强制全折可执行 /recall compact all）`
+							: "当前没有需要整理的超大旧工具窗口（上下文已处于精简状态）",
+						"info",
+					);
+				} else {
+					const keptBadge = res.keptCount > 0 ? `，保留 ${res.keptCount} 个活跃窗口` : "";
+					ctx.ui.notify(
+						`🧹 已整理 ${res.count} 个旧工具窗口${keptBadge}，预计释放 ~${res.savedTokensApprox.toLocaleString()} tokens（下一轮请求生效，原文仍可通过 session_recall 查阅）`,
 						"info",
 					);
 				}
@@ -1588,13 +2654,20 @@ export default function sessionRecallExtension(pi: ExtensionAPI): void {
 				savedCharsSum += edit.savedChars;
 			}
 			const approxSavedTokens = Math.round(savedCharsSum / 3.2);
+			const judge = resolveFastJudgeModel(pi, ctx, config);
+			const smartDesc = config.smartSelection
+				? judge
+					? `智能:${judge.id}`
+					: "智能:未配fastModel(回退规则)"
+				: "纯规则ROI";
 
 			const compactMsg =
 				current.compactedEntries.length > 0
 					? `已压缩归档: ${current.compactedEntries.length} 条 (#1..#${current.compactedEntries[current.compactedEntries.length - 1]!.seq})`
-					: `会话记录: ${current.entries.length} 条 (未触发全量压缩)`;
+					: `会话记录: ${current.entries.length} 条`;
 
-			const mcMsg = `微压缩: ${config.enabled ? `开启 (TTL=${config.cacheTtlMinutes}min, 步距=${config.keepRecentToolSteps}, 阈值=${(config.clearAtLeastTokens / 1000).toFixed(0)}k)` : "关闭"} · 已瘦身 ${totalMicroCount} 条旧工具输出${approxSavedTokens > 0 ? ` (~${approxSavedTokens.toLocaleString()} tokens)` : ""}`;
+			const dedupBadge = deduplicatedReadCount > 0 ? ` · 去重读取 ${deduplicatedReadCount} 次` : "";
+			const mcMsg = `窗口管理: ${config.enabled ? `开启 (${smartDesc}, TTL=${config.cacheTtlMinutes}m)` : "关闭"} · 已折叠 ${totalMicroCount} 个${approxSavedTokens > 0 ? ` (~${approxSavedTokens.toLocaleString()}t)` : ""}${dedupBadge}`;
 
 			const recentMsg =
 				recent.length > 0

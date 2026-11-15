@@ -53,26 +53,28 @@
   - 模型在对话中主动记录**用户纠正/反馈（feedback）**、**非显而易见的项目构建/架构特殊约定（project）**与**个人偏好（user）**，不记录易过期的代码模块总结
   - **200 行 / 25KB 启动加载上限**：每次新会话仅加载前 200 行（或 25KB），写入自动去重，接近或超出上限时自动提醒模型合并精简旧条目
 
-#### ② 无损历史回溯 + 跨会话项目连续性 + Cache-Aware 微压缩 (`extensions/session-recall.ts`)
+#### ② 无损历史回溯 + 跨会话项目连续性 + 智能工作区窗口微压缩 (`extensions/session-recall.ts`)
 - **跨会话项目连续性（Cross-Session Continuity）**：
   - 自动索引同一项目目录（`cwd`）下最近的多个历史会话摘要（首尾问题 + 会话 ID）注入 `<project_session_continuity>`
   - 当你新开窗口说“继续之前的工作”或询问上次改了什么时，模型会自动调用 `session_recall(session_id: "previous" | scope: "project")` 检索或读取历史会话记录
 - **Compact 后无损原文回溯（Post-Compaction Recall）**：
   - 当会话触发 `/compact` 或自动压缩后，自动生成确定性的 `#1..#N` 压缩前历史时间线目录，模型需要具体报错、行号或代码细节时可随时按 `#seq` 精确调取原始记录，彻底解决压缩失忆问题
-- **保护缓存命中率的微压缩（Cache-Aware Micro-Compaction）**：
-  - **热缓存期间零扰动**：连续对话时（空闲 `< 6` 分钟且旧工具输出未超 `30k` tokens）绝不修改历史消息，100% 保护云端 Prompt Cache 命中率
-  - **趁缓存过期免费瘦身**：当你离开 ≥ 6 分钟再发消息（云端 5 分钟缓存已自然过期）或旧工具堆积超 `30k` tokens 时，自动把距离当前 > 6 步的大体积旧工具输出（`read` / `bash` / `grep` / `codemode` / `web_fetch`）折叠为 `[Head 10 行 + Tail 8 行 + #seq 回溯指针]`，大幅削减重传 Token 成本
+- **智能缓存感知工作区窗口管理（`fastModel` + 位置感知缓存回本 ROI）**：
+  - **未改动重复 `read` 零成本拦截**：当模型再次读取已在上下文中完整展开且文件内容一字未变的文件时，当场拦截为单行 `#seq` 引用（TUI 显示 `unchanged (#seq)`）；若你在外部修改过文件，则完整放行最新内容并将旧快照标记为过期
+  - **`fastModel` 紧凑工作区筛选**：在发送新消息（含执行中途 `steer` 插话 / `followUp` 追问）时，将打开的大工具窗口整理成紧凑标签栏摘要交给 `/fast-model` 评估，精准折叠一次性搜索、无关调查分支与历史构建日志，保留当前正在修改/对照的核心源码文件（避免下一轮被迫重读）
+  - **位置感知后缀缓存回本公式（Position-Aware Suffix ROI）**：按每个待关窗口在上下文中的精确位置计算“破坏后续保留热缓存罚款 vs 预期多轮节省收益”——靠近队尾的废料窗口低成本当场折叠，压在深层热缓存底下的早期小窗口自动留待空闲超 `cacheTtlMinutes`（缓存自然过期）时零成本清理；所有折叠均保留 `[Head 10 行 + Tail 8 行 + #seq 回溯指针]` 无损兜底
 
 ---
 
-### 4. ⚡ 主模型 / 轻量模型双层架构与 `scout` 探索分流 (`compaction-model.ts` + `subagent/` + `permission-gate.ts`)
+### 4. ⚡ 主模型 / 轻量模型双层架构与 `scout` 探索分流 (`compaction-model.ts` + `subagent/` + `permission-gate.ts` + `session-recall.ts`)
 - **统一轻量模型 (`/fast-model`)**：
   - 对标 Claude Code 的双模型设计：平时编码用主模型（`/model`），高频辅助任务统一配置一个便宜快速的轻量模型（`/fast-model`，如 Haiku / Flash，默认强制 `thinking: off`）
-  - **一处配置，四处共用**：
+  - **一处配置，五处共用**：
     1. **上下文压缩**（`/compact` 与自动压缩）
     2. **代码库探索子 Agent**（`scout` / Explore）
-    3. **敏感命令安全审核**（`permission-gate.ts` 的 Auto Mode）
-    4. **分支历史摘要**（`/tree` 切换分支时）
+    3. **工作区工具窗口智能折叠**（`session-recall.ts` 智能微压缩）
+    4. **敏感命令安全审核**（`permission-gate.ts` 的 Auto Mode）
+    5. **分支历史摘要**（`/tree` 切换分支时）
 - **`scout` (Explore) 轻量探索子 Agent**：
   - 当主模型需要跨多文件搜索或理清未知调用链时，自动派发给 `scout` 在隔离上下文中探索（支持多任务并行 `tasks`），主对话只接收几百 Token 的 `{文件 + 行号 + 核心签名}` 浓缩结论
   - 子进程自动以极速模式启动（`--no-extensions --no-mcp --no-context-files`），并内置 `codemode` 支持单轮批量检索
@@ -84,8 +86,8 @@
 | :--- | :--- |
 | `pretty-ui.ts` | 24-bit 流光呼吸灯、连续工具折叠、Write/Edit 独立 Diff 卡片、长粘贴/长输入折叠、富文本 Markdown、Compact 历史保留 |
 | `pretty-footer.ts` | 双行炫彩遥测状态栏 + `/context` 上下文 Token 拆解与微压缩省流统计面板 |
-| `session-recall.ts` | 压缩前 `#seq` 原文回溯 + 同项目跨会话历史检索 + Cache-Aware 微压缩（`session_recall` 工具 + `/recall` 命令） |
-| `compaction-model.ts` | 统一轻量模型配置（`/fast-model`），自动驱动压缩、`scout` 探索、分支摘要与 Auto Mode |
+| `session-recall.ts` | 压缩前 `#seq` 原文回溯 + 同项目跨会话历史检索 + `fastModel` 智能工作区窗口管理与位置感知微压缩（`session_recall` 工具 + `/recall` 命令） |
+| `compaction-model.ts` | 统一轻量模型配置（`/fast-model`）+ 语义状态保真压缩提示词（区分事实/假设、记录验证状态与失败路径），驱动压缩、分支摘要等 |
 | `memory.ts` | 项目级（`.pi/MEMORY.md`）+ 全局（`~/.pi/agent/MEMORY.md`）持久记忆与 Auto Memory（200 行上限） |
 | `subagent/` + `agents/*.md` | 4 个专职子智能体：`scout`（轻量只读探索）、`planner`（架构规划）、`worker`（独立上下文执行）、`reviewer`（代码审查） |
 | `prompts/*.md` | 3 个组合工作流模板命令：`/scout-and-plan`（探索+规划）、`/implement`（探索+规划+实现）、`/implement-and-review`（实现+审查） |
@@ -94,7 +96,7 @@
 | `web.ts` | 原生联网搜索与网页抓取工具（`web_search` + `web_fetch`，基于 DeepSeek Search/Fetch API，支持 Tavily / 直连自动兜底） |
 | `questionnaire.ts` | 结构化多选/Tab 交互提问工具（`questionnaire`） |
 | `todo.ts` | 会话内任务看板工具与 `/todos` 命令 |
-| `handoff.ts` | `/handoff <目标>` 提炼当前上下文并无缝开启新会话 |
+| `handoff.ts` | `/handoff <目标>` 提炼高密度语义状态（已验证事实、改动验证状态、防踩坑记录与执行计划）并开启新会话 |
 | `git-checkpoint.ts` | 每轮修改前自动创建 `git stash` 检查点，`/fork` 时可一键回滚代码 |
 | `protected-paths.ts` | 禁止写入 `.env`、`.git/`、私钥等敏感路径 |
 | `interactive-shell.ts` | `/shell <命令>` 切换到原生交互式终端（支持 `vim`、`htop`、`git rebase -i`） |
@@ -146,10 +148,10 @@ pi install git+https://github.com/ThomasZB/pi-config.git
 | 命令 / 快捷键 | 作用 |
 | :--- | :--- |
 | `/reload` | 热重载所有扩展、主题、智能体与配置（并恢复完整历史视图） |
-| `/fast-model` | 交互式选择或查看全局轻量模型（统一用于 `/compact` 上下文压缩、`scout` 代码探索、`/tree` 分支摘要与 Auto Mode 审核） |
+| `/fast-model` | 交互式选择或查看全局轻量模型（统一用于 `/compact` 压缩、`scout` 探索、智能窗口微压缩、`/tree` 分支摘要与 Auto Mode 审核） |
 | `/context` | 打开彩色上下文占用拆解面板（查看 System / Tools / Messages / Tool Outputs 占比、微压缩节省 Token 数及 Top 5 占用项） |
 | `/auto-mode` | 查看或开关敏感命令 Auto Mode 智能审核（`on` / `off` / `status`） |
-| `/recall` | 查看回溯与微压缩状态（`/recall ttl <分钟>` 设置缓存过期微压缩时间，默认 6 分钟；`/recall compact` 立即手动瘦身旧工具输出） |
+| `/recall` | 查看回溯与智能窗口管理状态（`/recall smart on\|off` 开关 `fastModel` 筛选；`/recall ttl <分钟>` 设置缓存过期整理时间；`/recall compact [all]` 立即整理） |
 | `/fold` (`Ctrl+Alt+F`) | 一键展开/折叠输入框内的粘贴日志块，或展开/折叠对话中的多行用户输入 |
 | `/history` | 切换「保留 Compact 前完整历史记录」vs「仅显示压缩后精简视图」 |
 | `/compact-tools` | 切换「Claude 风格连续命令折叠 + 呼吸灯视图」vs「默认输出」 |

@@ -17,27 +17,31 @@ import { type Message, uuidv7 } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { BorderedLoader, convertToLlm, serializeConversation } from "@earendil-works/pi-coding-agent";
 
-const SYSTEM_PROMPT = `You are a context transfer assistant. Given a conversation history and the user's goal for a new thread, generate a focused prompt that:
+const SYSTEM_PROMPT = `You are a semantic state handoff assistant. Given a conversation history and the user's goal for a new thread, distill what matters into a compact, high-precision handoff prompt so a fresh session can continue seamlessly without re-doing work.
 
-1. Summarizes relevant context from the conversation (decisions made, approaches taken, key findings)
-2. Lists any relevant files that were discussed or modified
-3. Clearly states the next task based on the user's goal
-4. Is self-contained - the new thread should be able to proceed without the old conversation
+Follow these state-preservation rules:
+1. Separate Verified Facts from Assumptions: Clearly distinguish confirmed behavior/root causes from unverified hypotheses. Never present a guess as an established fact.
+2. Exact Evidence & Verification Status: Preserve exact file paths, function/symbol names, key values/errors, and every change's verification status (e.g. tested & passing, typechecked only, untested, uncommitted).
+3. Failed Paths & Ruled-Out Approaches: Explicitly record approaches or commands that already failed or were ruled out (and why), so the new thread does not repeat dead ends.
+4. Pointers Over Hallucination: Never invent missing outputs. If important details live in files or earlier logs, point to exact file paths/line ranges, narrow commands, or \`session_recall\` (\`session_id: "previous"\`).
+5. Concrete Execution Plan: State remaining subgoals in execution order, the immediate first command or file edit, and the condition for completion based on the user's goal.
 
-Format your response as a prompt the user can send to start the new thread. Be concise but include all necessary context. Do not include any preamble like "Here's the prompt" - just output the prompt itself.
+Format your response directly as the prompt the user will send to start the new thread. Be concise and high-signal. Do NOT include any preamble like "Here's the prompt". Omit "Tried & Ruled Out" if nothing failed.
 
-Example output format:
-## Context
-We've been working on X. Key decisions:
-- Decision 1
-- Decision 2
+Output format:
+## Context & Verified State
+- [Confirmed facts, architectural decisions, and constraints]
+- [Unverified hypotheses, if any, explicitly labeled]
 
-Files involved:
-- path/to/file1.ts
-- path/to/file2.ts
+## Changes & Relevant Files
+- \`path/to/file.ts\`: [Key findings or modifications + verification status]
 
-## Task
-[Clear description of what to do next based on user's goal]`;
+## Tried & Ruled Out
+- [Failed approaches/commands to avoid repeating — omit section if none]
+
+## Task & Next Steps
+1. [Immediate next action / edit / command]
+2. [Remaining subgoals in order + completion criteria]`;
 
 function entryToMessage(entry: SessionEntry): AgentMessage | undefined {
 	if (entry.type === "message") {

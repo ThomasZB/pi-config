@@ -1027,6 +1027,8 @@ function formatSingleToolLine(
 			resultDesc = fg("error", truncateToWidth(errLine, 36, "…"));
 		} else if (result?.content?.some((c: any) => c.type === "image")) {
 			resultDesc = fg("muted", "image");
+		} else if (typeof (result?.details as any)?.deduplicatedFromSeq === "number") {
+			resultDesc = fg("muted", `unchanged (#${(result.details as any).deduplicatedFromSeq})`);
 		} else {
 			const out = extractText(result);
 			const lineCount = out ? out.split("\n").length : 0;
