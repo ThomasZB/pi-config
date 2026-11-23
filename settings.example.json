@@ -3,6 +3,7 @@
   "theme": "catppuccin-latte/tokyo-night",
   "defaultTools": ["+grep", "+find", "+ls", "+codemode"],
   "fastModel": "anthropic/claude-haiku-4-5",
+  "autoCompact": "80%",
   "web": {
     "deepseekApiKeyEnv": "DEEPSEEK_API_KEY"
   },

@@ -1,5 +1,5 @@
 /**
- * Compaction Model & Semantic State Prompt Extension
+ * Compaction Model, Adaptive Auto-Compact & Semantic State Prompt Extension
  *
  * 1. Injects high-precision semantic state preservation guidelines (inspired by
  *    arXiv:2611.05306 Appendix A) into `/compact`, auto-compaction, and `/tree`
@@ -9,36 +9,37 @@
  *    - Preserves failed paths / ruled-out approaches to prevent rework
  *    - Records actionable next steps, completion criteria, and recall pointers
  *
- * 2. Allows configuring a dedicated (typically faster/cheaper) model and thinking level
- *    for context compaction and branch summarization, while preserving 100% of Pi's
- *    native summarization format, split-turn handling, and cumulative
- *    `<read-files>` / `<modified-files>` tracking.
+ * 2. Adaptive Auto-Compact (`/autocompact`):
+ *    - Percentage-first context threshold (e.g. `80%`) that scales automatically
+ *      with any model's `contextWindow` (200K -> 160K, 1M -> 800K), never capping
+ *      stronger/larger-window models with stale fixed token limits.
+ *    - Triggers cleanly at task boundaries (`agent_settled`) so mid-task multi-step
+ *      tool chains are never aborted or split mid-reasoning, while intercepting
+ *      `session_before_compact` so `/autocompact off` and high thresholds (e.g. `95%`)
+ *      take effect immediately without reload or early native-reserve clamping.
+ *    - Zero LLM tool schema / system-prompt overhead.
  *
- * Configuration priority (highest to lowest):
- * 1. CLI flag: `--compact-model <provider/modelId>`
- * 2. Environment variable: `PI_COMPACTION_MODEL` (and `PI_COMPACTION_THINKING`)
- * 3. Project settings (`.pi/settings.json`): `compaction.model` / `compaction.thinkingLevel`
- * 4. Global settings (`~/.pi/agent/settings.json`): `compaction.model` / `compaction.thinkingLevel`
+ * 3. Unified lightweight model (`/fast-model`) for context compaction and branch
+ *    summarization, while preserving 100% of Pi's native summarization format,
+ *    split-turn handling, and cumulative `<read-files>` / `<modified-files>` tracking.
  *
- * Example in `~/.pi/agent/settings.json`:
+ * Configuration in `~/.pi/agent/settings.json` or `.pi/settings.json`:
  * ```json
  * {
- *   "compaction": {
- *     "model": "anthropic/claude-haiku-4-5",
- *     "thinkingLevel": "off"
- *   }
+ *   "fastModel": "anthropic/claude-haiku-4-5",
+ *   "autoCompact": "80%"
  * }
  * ```
- * You can also specify a fallback array or comma-separated list:
- * `"model": ["anthropic/claude-haiku-4-5", "google/gemini-2.5-flash"]`
  *
- * Interactive command:
- * - `/compact-model`                    Open interactive model selector
- * - `/compact-model <provider/model>`   Set global compaction model
- * - `/compact-model -p <provider/model>`Set project compaction model
- * - `/compact-model thinking <level>`   Set compaction thinking level (off|minimal|low|medium|high)
- * - `/compact-model off`                Reset to follow the active session model
- * - `/compact-model status`             Show current compaction model configuration
+ * Interactive commands:
+ * - `/autocompact`                      Open interactive threshold selector
+ * - `/autocompact <80% | 75 | 160k>`    Set global auto-compact threshold
+ * - `/autocompact -p <80%>`             Set project-level threshold (`.pi/settings.json`)
+ * - `/autocompact off`                  Disable automatic threshold compaction
+ * - `/autocompact auto`                 Reset to Pi's native reserve-token behavior
+ * - `/autocompact status`               Show effective threshold & remaining budget
+ * - `/autocompact now`                  Trigger compaction immediately
+ * - `/fast-model`                       Configure lightweight model for compaction & scout
  */
 
 import * as fs from "node:fs";
@@ -47,6 +48,7 @@ import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import {
 	compact,
+	DEFAULT_COMPACTION_SETTINGS,
 	type ExtensionAPI,
 	type ExtensionContext,
 	generateBranchSummary,
@@ -84,7 +86,17 @@ interface CompactionModelConfig {
 	source: "flag" | "env" | "project" | "global" | "default";
 }
 
+interface RawAutoCompactObject {
+	enabled?: boolean;
+	threshold?: string | number;
+	customInstructions?: string;
+	[key: string]: unknown;
+}
+
+type RawAutoCompactValue = boolean | number | string | RawAutoCompactObject;
+
 interface RawSettingsFile {
+	autoCompact?: RawAutoCompactValue;
 	fastModel?: string | string[];
 	fastThinkingLevel?: string;
 	fast?: {
@@ -95,11 +107,264 @@ interface RawSettingsFile {
 	compactionModel?: string | string[];
 	compactionThinkingLevel?: string;
 	compaction?: {
+		enabled?: boolean;
+		reserveTokens?: number;
+		modelOverrides?: Record<string, { reserveTokens?: number; keepRecentTokens?: number }>;
 		model?: string | string[];
 		thinkingLevel?: string;
 		[key: string]: unknown;
 	};
 	[key: string]: unknown;
+}
+
+const MIN_PERCENT_THRESHOLD = 15;
+const MAX_PERCENT_THRESHOLD = 97;
+const MIN_TOKEN_THRESHOLD = 8_000;
+/** Minimum output/prompt headroom reserved so the summarization call itself does not overflow */
+const MIN_SUMMARY_HEADROOM_TOKENS = 8_192;
+/** Minimum new token growth required after an auto-compaction before triggering again */
+const MIN_RECOMPACT_GROWTH_TOKENS = 4_000;
+
+type ParsedAutoCompactRule =
+	| { mode: "off"; customInstructions?: string }
+	| { mode: "native"; customInstructions?: string }
+	| { mode: "percent"; percent: number; customInstructions?: string }
+	| { mode: "tokens"; tokens: number; customInstructions?: string };
+
+interface ResolvedAutoCompactConfig {
+	enabled: boolean;
+	mode: "off" | "native" | "percent" | "tokens";
+	source: "flag" | "env" | "project" | "global" | "default";
+	/** Human-readable rule label, e.g. "80%" / "160k" / "native (预留 16.4k)" / "off" */
+	label: string;
+	/** Effective context token level that triggers auto-compaction for the active model */
+	triggerTokens: number;
+	/** Effective buffer tokens (contextWindow - triggerTokens) */
+	reserveTokens: number;
+	percent?: number;
+	configuredTokens?: number;
+	/** True if a fixed token limit had to be clamped down to fit a smaller model window */
+	clampedToWindow?: boolean;
+	customInstructions?: string;
+}
+
+function formatCompactTokens(count: number): string {
+	if (count < 1_000) return `${Math.round(count)}`;
+	if (count < 10_000) return `${(count / 1_000).toFixed(1)}k`;
+	if (count < 1_000_000) return `${Math.round(count / 1_000)}k`;
+	return `${(count / 1_000_000).toFixed(1)}M`;
+}
+
+function parseAutoCompactSpec(raw: unknown): ParsedAutoCompactRule | undefined {
+	if (raw === undefined || raw === null) return undefined;
+
+	if (typeof raw === "boolean") {
+		return raw ? { mode: "native" } : { mode: "off" };
+	}
+
+	if (typeof raw === "number") {
+		if (!Number.isFinite(raw)) return undefined;
+		if (raw === 0) return { mode: "off" };
+		if (raw >= MIN_PERCENT_THRESHOLD && raw <= MAX_PERCENT_THRESHOLD) {
+			return { mode: "percent", percent: Math.round(raw * 10) / 10 };
+		}
+		if (raw >= MIN_TOKEN_THRESHOLD) {
+			return { mode: "tokens", tokens: Math.round(raw) };
+		}
+		return undefined;
+	}
+
+	if (typeof raw === "string") {
+		const trimmed = raw.trim();
+		if (!trimmed) return undefined;
+		const lower = trimmed.toLowerCase();
+
+		if (["off", "false", "disable", "disabled", "none", "0"].includes(lower)) {
+			return { mode: "off" };
+		}
+		if (["on", "true", "auto", "default", "native", "reset"].includes(lower)) {
+			return { mode: "native" };
+		}
+
+		// Percentage: "80%" or "82.5%"
+		const pctMatch = lower.match(/^(\d+(?:\.\d+)?)\s*%$/);
+		if (pctMatch) {
+			const pct = Number.parseFloat(pctMatch[1]);
+			if (Number.isFinite(pct) && pct >= MIN_PERCENT_THRESHOLD && pct <= MAX_PERCENT_THRESHOLD) {
+				return { mode: "percent", percent: Math.round(pct * 10) / 10 };
+			}
+			return undefined;
+		}
+
+		// Token suffix: "160k", "1.2m"
+		const unitMatch = lower.match(/^(\d+(?:\.\d+)?)\s*([km])$/);
+		if (unitMatch) {
+			const base = Number.parseFloat(unitMatch[1]);
+			const mult = unitMatch[2] === "m" ? 1_000_000 : 1_000;
+			const tokens = Math.round(base * mult);
+			if (Number.isFinite(tokens) && tokens >= MIN_TOKEN_THRESHOLD) {
+				return { mode: "tokens", tokens };
+			}
+			return undefined;
+		}
+
+		// Plain numeric string: 15..97 -> percent, >= 8000 -> tokens
+		if (/^\d+(?:\.\d+)?$/.test(lower)) {
+			const num = Number.parseFloat(lower);
+			if (num === 0) return { mode: "off" };
+			if (num >= MIN_PERCENT_THRESHOLD && num <= MAX_PERCENT_THRESHOLD) {
+				return { mode: "percent", percent: Math.round(num * 10) / 10 };
+			}
+			if (num >= MIN_TOKEN_THRESHOLD) {
+				return { mode: "tokens", tokens: Math.round(num) };
+			}
+		}
+
+		return undefined;
+	}
+
+	if (typeof raw === "object" && !Array.isArray(raw)) {
+		const obj = raw as RawAutoCompactObject;
+		const customInstructions =
+			typeof obj.customInstructions === "string" && obj.customInstructions.trim()
+				? obj.customInstructions.trim()
+				: undefined;
+		if (obj.enabled === false) {
+			return { mode: "off", customInstructions };
+		}
+		if (obj.threshold !== undefined) {
+			const parsed = parseAutoCompactSpec(obj.threshold);
+			if (parsed) {
+				return { ...parsed, customInstructions };
+			}
+		}
+		if (obj.enabled === true || customInstructions) {
+			return { mode: "native", customInstructions };
+		}
+	}
+
+	return undefined;
+}
+
+function getNativeReserveTokens(
+	projectSettings?: RawSettingsFile,
+	globalSettings?: RawSettingsFile,
+	model?: { provider: string; id: string },
+): number {
+	const modelKey = model ? `${model.provider}/${model.id}` : undefined;
+	const candidates = [
+		modelKey ? projectSettings?.compaction?.modelOverrides?.[modelKey]?.reserveTokens : undefined,
+		projectSettings?.compaction?.reserveTokens,
+		modelKey ? globalSettings?.compaction?.modelOverrides?.[modelKey]?.reserveTokens : undefined,
+		globalSettings?.compaction?.reserveTokens,
+	];
+	for (const val of candidates) {
+		if (typeof val === "number" && Number.isFinite(val) && val >= 0) {
+			return Math.round(val);
+		}
+	}
+	return DEFAULT_COMPACTION_SETTINGS.reserveTokens;
+}
+
+function resolveAutoCompactConfig(
+	pi: ExtensionAPI,
+	cwd: string,
+	contextWindow: number,
+	model?: { provider: string; id: string },
+): ResolvedAutoCompactConfig {
+	const safeWindow = contextWindow > 0 ? contextWindow : 200_000;
+	const maxSafeTrigger = Math.max(MIN_TOKEN_THRESHOLD, safeWindow - MIN_SUMMARY_HEADROOM_TOKENS);
+
+	const projectSettings = readJsonSettings(path.join(cwd, ".pi", "settings.json"));
+	const globalSettings = readJsonSettings(path.join(getAgentDir(), "settings.json"));
+	const nativeReserve = getNativeReserveTokens(projectSettings, globalSettings, model);
+
+	const sources: Array<{ raw: unknown; source: ResolvedAutoCompactConfig["source"] }> = [
+		{ raw: pi.getFlag("autocompact"), source: "flag" },
+		{ raw: process.env.PI_AUTOCOMPACT ?? process.env.PI_AUTOCOMPACT_PCT, source: "env" },
+		{ raw: projectSettings?.autoCompact, source: "project" },
+		{ raw: globalSettings?.autoCompact, source: "global" },
+	];
+
+	let chosenRule: ParsedAutoCompactRule | undefined;
+	let chosenSource: ResolvedAutoCompactConfig["source"] = "default";
+
+	for (const entry of sources) {
+		const parsed = parseAutoCompactSpec(entry.raw);
+		if (parsed) {
+			chosenRule = parsed;
+			chosenSource = entry.source;
+			break;
+		}
+	}
+
+	// Respect native `compaction.enabled: false` when `autoCompact` is not explicitly configured
+	if (!chosenRule) {
+		if (projectSettings?.compaction?.enabled === false) {
+			chosenRule = { mode: "off" };
+			chosenSource = "project";
+		} else if (globalSettings?.compaction?.enabled === false) {
+			chosenRule = { mode: "off" };
+			chosenSource = "global";
+		} else {
+			chosenRule = { mode: "native" };
+			chosenSource = "default";
+		}
+	}
+
+	if (chosenRule.mode === "off") {
+		return {
+			enabled: false,
+			mode: "off",
+			source: chosenSource,
+			label: "off",
+			triggerTokens: safeWindow,
+			reserveTokens: 0,
+			customInstructions: chosenRule.customInstructions,
+		};
+	}
+
+	if (chosenRule.mode === "percent") {
+		const rawTrigger = Math.round((chosenRule.percent / 100) * safeWindow);
+		const triggerTokens = Math.max(MIN_TOKEN_THRESHOLD, Math.min(rawTrigger, maxSafeTrigger));
+		return {
+			enabled: true,
+			mode: "percent",
+			source: chosenSource,
+			label: `${chosenRule.percent}%`,
+			percent: chosenRule.percent,
+			triggerTokens,
+			reserveTokens: Math.max(0, safeWindow - triggerTokens),
+			customInstructions: chosenRule.customInstructions,
+		};
+	}
+
+	if (chosenRule.mode === "tokens") {
+		const clampedToWindow = chosenRule.tokens > maxSafeTrigger;
+		const triggerTokens = Math.max(MIN_TOKEN_THRESHOLD, Math.min(chosenRule.tokens, maxSafeTrigger));
+		return {
+			enabled: true,
+			mode: "tokens",
+			source: chosenSource,
+			label: formatCompactTokens(chosenRule.tokens),
+			configuredTokens: chosenRule.tokens,
+			clampedToWindow,
+			triggerTokens,
+			reserveTokens: Math.max(0, safeWindow - triggerTokens),
+			customInstructions: chosenRule.customInstructions,
+		};
+	}
+
+	const triggerTokens = Math.max(MIN_TOKEN_THRESHOLD, safeWindow - nativeReserve);
+	return {
+		enabled: true,
+		mode: "native",
+		source: chosenSource,
+		label: `native (预留 ${formatCompactTokens(nativeReserve)})`,
+		triggerTokens,
+		reserveTokens: Math.max(0, safeWindow - triggerTokens),
+		customInstructions: chosenRule.customInstructions,
+	};
 }
 
 function parseModelCandidates(value: unknown): string[] {
@@ -449,18 +714,133 @@ export default function compactionModelExtension(pi: ExtensionAPI): void {
 		description: "Alias for --fast-model",
 		type: "string",
 	});
+	pi.registerFlag("autocompact", {
+		description: "Auto-compaction context threshold, e.g. 80%, 160k, auto, or off",
+		type: "string",
+	});
+
+	let autoCompactingInFlight = false;
+	let isThresholdTriggeredCompact = false;
+	let lastAutoCompactLeafId: string | null = null;
+	let lastAutoCompactPostTokens: number | undefined;
+
+	pi.on("session_start", () => {
+		autoCompactingInFlight = false;
+		isThresholdTriggeredCompact = false;
+		lastAutoCompactLeafId = null;
+		lastAutoCompactPostTokens = undefined;
+	});
+
+	pi.on("session_compact", (_event, ctx) => {
+		lastAutoCompactLeafId = ctx.sessionManager.getLeafId();
+	});
+
+	// Trigger adaptive auto-compaction cleanly at task boundaries (`agent_settled`),
+	// never aborting or splitting an active multi-step tool loop mid-task.
+	pi.on("agent_settled", (event, ctx) => {
+		if (event.aborted || autoCompactingInFlight || ctx.hasPendingMessages()) {
+			return;
+		}
+
+		const usage = ctx.getContextUsage();
+		const currentTokens = usage?.tokens ?? null;
+		const contextWindow = usage?.contextWindow ?? ctx.model?.contextWindow ?? 0;
+		if (currentTokens === null || contextWindow <= 0) {
+			return;
+		}
+
+		const ac = resolveAutoCompactConfig(pi, ctx.cwd, contextWindow, ctx.model);
+		if (!ac.enabled || ac.mode === "native") {
+			return;
+		}
+		if (currentTokens < ac.triggerTokens) {
+			return;
+		}
+
+		const leafId = ctx.sessionManager.getLeafId();
+		if (leafId && leafId === lastAutoCompactLeafId) {
+			return;
+		}
+		if (
+			lastAutoCompactPostTokens !== undefined &&
+			currentTokens - lastAutoCompactPostTokens < MIN_RECOMPACT_GROWTH_TOKENS
+		) {
+			return;
+		}
+
+		autoCompactingInFlight = true;
+		isThresholdTriggeredCompact = true;
+		lastAutoCompactLeafId = leafId;
+
+		const pctStr = ((currentTokens / contextWindow) * 100).toFixed(1);
+		if (ctx.hasUI) {
+			ctx.ui.notify(
+				`📦 上下文已达 ${pctStr}% (${formatCompactTokens(currentTokens)}/${formatCompactTokens(contextWindow)}，阈值 ${ac.label})，正在自动压缩...`,
+				"info",
+			);
+		}
+
+		ctx.compact({
+			customInstructions: ac.customInstructions,
+			onComplete: () => {
+				autoCompactingInFlight = false;
+				isThresholdTriggeredCompact = false;
+				lastAutoCompactLeafId = ctx.sessionManager.getLeafId();
+				const afterUsage = ctx.getContextUsage();
+				lastAutoCompactPostTokens = afterUsage?.tokens ?? undefined;
+				if (ctx.hasUI) {
+					const afterStr =
+						afterUsage?.tokens !== null && afterUsage?.tokens !== undefined
+							? ` → ${formatCompactTokens(afterUsage.tokens)} (${(afterUsage.percent ?? 0).toFixed(1)}%)`
+							: "";
+					ctx.ui.notify(`✅ 自动压缩完成：${formatCompactTokens(currentTokens)}${afterStr}`, "info");
+				}
+			},
+			onError: (err) => {
+				autoCompactingInFlight = false;
+				isThresholdTriggeredCompact = false;
+				const msg = err.message || String(err);
+				if (/nothing to compact|already compacted|too few|no messages/i.test(msg)) {
+					lastAutoCompactPostTokens = currentTokens;
+					return;
+				}
+				if (ctx.hasUI) {
+					ctx.ui.notify(`⚠️ 自动压缩未完成: ${msg}`, "warning");
+				}
+			},
+		});
+	});
 
 	// Intercept manual (/compact) and automatic compaction
 	pi.on("session_before_compact", async (event, ctx) => {
+		const contextWindow = ctx.getContextUsage()?.contextWindow ?? ctx.model?.contextWindow ?? 200_000;
+		const ac = resolveAutoCompactConfig(pi, ctx.cwd, contextWindow, ctx.model);
+
+		// Respect `/autocompact off` and high user thresholds (e.g. 95%) without requiring /reload,
+		// while always allowing manual `/compact` and emergency context-overflow recovery.
+		if (event.reason === "threshold" && !isThresholdTriggeredCompact) {
+			if (!ac.enabled) {
+				return { cancel: true };
+			}
+			if (
+				(ac.mode === "percent" || ac.mode === "tokens") &&
+				event.preparation.tokensBefore < ac.triggerTokens
+			) {
+				return { cancel: true };
+			}
+		}
+
+		const effectiveCustomInstructions = event.customInstructions ?? ac.customInstructions;
+
 		const target = await resolveCompactionTarget(pi, ctx);
 		if (!target) return;
 
-		const { preparation, branchEntries, customInstructions, signal } = event;
+		const { preparation, branchEntries, signal } = event;
 
 		preservePreviousHookFileOps(branchEntries, preparation.fileOps);
 
 		const modelLabel = `${target.model.provider}/${target.model.id}`;
-		if (target.usesCustomTarget) {
+		if (target.usesCustomTarget && !isThresholdTriggeredCompact) {
 			const thinkingBadge = target.thinkingLevel !== "off" ? `:${target.thinkingLevel}` : "";
 			ctx.ui.notify(
 				`⚡ 正在使用 ${modelLabel}${thinkingBadge} 压缩上下文 (${preparation.tokensBefore.toLocaleString()} tokens)...`,
@@ -474,7 +854,7 @@ export default function compactionModelExtension(pi: ExtensionAPI): void {
 				target.model,
 				target.apiKey,
 				target.headers,
-				mergeCompactionInstructions(customInstructions),
+				mergeCompactionInstructions(effectiveCustomInstructions),
 				signal,
 				target.thinkingLevel,
 				undefined,
@@ -841,5 +1221,328 @@ export default function compactionModelExtension(pi: ExtensionAPI): void {
 		description: "查看或设置轻量模型 Fast Model (统一用于上下文压缩 /compact、Scout 代码探索、Auto Mode 安全审核)",
 		getArgumentCompletions: commandCompletions,
 		handler: fastModelCommandHandler,
+	});
+
+	// ─── /autocompact command ────────────────────────────────────────────────
+	const applyAutoCompactSetting = async (
+		ctx: ExtensionContext,
+		rawSpec: string,
+		isProject: boolean,
+	): Promise<boolean> => {
+		const parsed = parseAutoCompactSpec(rawSpec);
+		if (!parsed) {
+			ctx.ui.notify(
+				`无效的阈值 "${rawSpec}"。支持百分比 (${MIN_PERCENT_THRESHOLD}%–${MAX_PERCENT_THRESHOLD}%，推荐如 80%)、Token 数 (如 160k)、auto 或 off`,
+				"warning",
+			);
+			return false;
+		}
+
+		const globalSettingsPath = path.join(getAgentDir(), "settings.json");
+		const projectSettingsPath = path.join(ctx.cwd, ".pi", "settings.json");
+		const targetPath = isProject ? projectSettingsPath : globalSettingsPath;
+
+		const saveValue = (data: RawSettingsFile) => {
+			const existingInstr =
+				typeof data.autoCompact === "object" &&
+				data.autoCompact !== null &&
+				!Array.isArray(data.autoCompact) &&
+				typeof data.autoCompact.customInstructions === "string"
+					? data.autoCompact.customInstructions
+					: undefined;
+
+			if (parsed.mode === "native") {
+				if (existingInstr) {
+					data.autoCompact = { customInstructions: existingInstr };
+				} else {
+					delete data.autoCompact;
+				}
+				return;
+			}
+
+			const formatSavedTokens = (tokens: number): string => {
+				if (tokens % 1_000_000 === 0) return `${tokens / 1_000_000}m`;
+				const k = tokens / 1_000;
+				return Number.isInteger(k) ? `${k}k` : `${Math.round(k * 10) / 10}k`;
+			};
+
+			const scalarValue: string =
+				parsed.mode === "off"
+					? "off"
+					: parsed.mode === "percent"
+						? `${parsed.percent}%`
+						: formatSavedTokens(parsed.tokens);
+
+			if (existingInstr) {
+				data.autoCompact =
+					parsed.mode === "off"
+						? { enabled: false, customInstructions: existingInstr }
+						: { threshold: scalarValue, customInstructions: existingInstr };
+			} else {
+				data.autoCompact = scalarValue;
+			}
+		};
+
+		await updateJsonSettings(targetPath, saveValue);
+		// If resetting to native globally and project settings also had an override, leave project only if `-p` wasn't used?
+		// Better: if user runs `/autocompact auto` without `-p` while project has an override, note it clearly.
+		if (!isProject && parsed.mode === "native" && fs.existsSync(projectSettingsPath)) {
+			const proj = readJsonSettings(projectSettingsPath);
+			if (proj?.autoCompact !== undefined) {
+				await updateJsonSettings(projectSettingsPath, saveValue);
+			}
+		}
+
+		// Reset anti-loop guard so a newly lowered threshold can trigger on next turn
+		lastAutoCompactLeafId = null;
+		lastAutoCompactPostTokens = undefined;
+
+		const usage = ctx.getContextUsage();
+		const contextWindow = usage?.contextWindow ?? ctx.model?.contextWindow ?? 200_000;
+		const effective = resolveAutoCompactConfig(pi, ctx.cwd, contextWindow, ctx.model);
+		const scopeLabel = isProject ? "项目" : "全局";
+		const modelName = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "当前模型";
+
+		if (!effective.enabled) {
+			ctx.ui.notify(
+				`⏸️ 已关闭${scopeLabel}自动压缩 (仍可手动 /compact，物理溢出时仍自动兜底恢复)`,
+				"info",
+			);
+			return true;
+		}
+
+		if (effective.mode === "native") {
+			ctx.ui.notify(
+				`✅ 已恢复 Pi 原生默认策略：预留 ${formatCompactTokens(effective.reserveTokens)} 缓冲 (${modelName} 约 ${formatCompactTokens(effective.triggerTokens)} 触发)`,
+				"info",
+			);
+			return true;
+		}
+
+		const fixedTokenHint =
+			effective.mode === "tokens"
+				? "（提示：切换更大窗口模型时推荐使用百分比，如 80%，可随模型窗口自动扩容）"
+				: "";
+		const overNotice =
+			usage?.tokens !== null && usage?.tokens !== undefined && usage.tokens >= effective.triggerTokens
+				? ` · 当前已用 ${formatCompactTokens(usage.tokens)}，将在下轮回复完成后自动压缩（或输入 /autocompact now 立即压缩）`
+				: "";
+
+		ctx.ui.notify(
+			`✅ 已设置${scopeLabel}自动压缩阈值: ${effective.label} → ${modelName} 满 ~${formatCompactTokens(effective.triggerTokens)}/${formatCompactTokens(contextWindow)} 时触发${fixedTokenHint}${overNotice}`,
+			"info",
+		);
+		return true;
+	};
+
+	const autoCompactCommandHandler = async (args: string, ctx: ExtensionContext) => {
+		let rawArgs = args.trim();
+		let isProject = false;
+		if (rawArgs === "-p" || rawArgs === "--project") {
+			isProject = true;
+			rawArgs = "";
+		} else if (rawArgs.startsWith("-p ") || rawArgs.startsWith("--project ")) {
+			isProject = true;
+			rawArgs = rawArgs.replace(/^(-p|--project)\s+/, "").trim();
+		}
+
+		const usage = ctx.getContextUsage();
+		const contextWindow = usage?.contextWindow ?? ctx.model?.contextWindow ?? 200_000;
+		const usedTokens = usage?.tokens ?? null;
+		const ac = resolveAutoCompactConfig(pi, ctx.cwd, contextWindow, ctx.model);
+		const modelLabel = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "未选择模型";
+
+		// 1. `/autocompact status`
+		if (rawArgs.toLowerCase() === "status") {
+			if (!ac.enabled) {
+				ctx.ui.notify(
+					`自动压缩状态 [${ac.source}]: 已关闭 (off) · 当前上下文: ${usedTokens !== null ? `${formatCompactTokens(usedTokens)}/` : ""}${formatCompactTokens(contextWindow)} (${modelLabel})`,
+					"info",
+				);
+				return;
+			}
+			const pctTrigger = ((ac.triggerTokens / contextWindow) * 100).toFixed(1);
+			const remaining =
+				usedTokens !== null ? Math.max(0, ac.triggerTokens - usedTokens) : undefined;
+			const usagePart =
+				usedTokens !== null
+					? ` · 当前已用 ${formatCompactTokens(usedTokens)} (${((usedTokens / contextWindow) * 100).toFixed(1)}%)，距触发还剩 ~${formatCompactTokens(remaining!)}`
+					: "";
+			ctx.ui.notify(
+				`自动压缩配置 [${ac.source}]: ${ac.label} → 在 ~${formatCompactTokens(ac.triggerTokens)}/${formatCompactTokens(contextWindow)} (${pctTrigger}%) 触发${usagePart}`,
+				"info",
+			);
+			return;
+		}
+
+		// 2. `/autocompact now` — immediate manual trigger with configured guidelines
+		if (rawArgs.toLowerCase() === "now") {
+			ctx.ui.notify("📦 正在立即执行上下文压缩...", "info");
+			ctx.compact({
+				customInstructions: ac.customInstructions,
+				onComplete: () => {
+					if (ctx.hasUI) ctx.ui.notify("✅ 上下文压缩完成", "info");
+				},
+				onError: (err) => {
+					if (ctx.hasUI) ctx.ui.notify(`压缩失败: ${err.message}`, "error");
+				},
+			});
+			return;
+		}
+
+		// 3. Direct argument: `/autocompact [-p] 80% | off | auto | 160k`
+		if (rawArgs.length > 0) {
+			await applyAutoCompactSetting(ctx, rawArgs, isProject);
+			return;
+		}
+
+		// 4. Interactive selector when called without threshold argument
+		const pctTokens = (pct: number) =>
+			formatCompactTokens(
+				Math.min(
+					Math.round((pct / 100) * contextWindow),
+					Math.max(MIN_TOKEN_THRESHOLD, contextWindow - MIN_SUMMARY_HEADROOM_TOKENS),
+				),
+			);
+
+		const presets: Array<{ spec: string; label: string; isActive: boolean }> = [
+			{
+				spec: "80%",
+				label: `⚡ 80% — 推荐平衡档 (${modelLabel} 约 ${pctTokens(80)}/${formatCompactTokens(contextWindow)} 触发，换大模型自动扩容)`,
+				isActive: ac.enabled && ac.mode === "percent" && ac.percent === 80,
+			},
+			{
+				spec: "75%",
+				label: `🎯 75% — 积极精简档 (约 ${pctTokens(75)} 触发，防超长上下文后段注意力退化)`,
+				isActive: ac.enabled && ac.mode === "percent" && ac.percent === 75,
+			},
+			{
+				spec: "85%",
+				label: `📦 85% — 标准水位档 (约 ${pctTokens(85)} 触发，对标 Claude Code / Qwen 默认水位)`,
+				isActive: ac.enabled && ac.mode === "percent" && ac.percent === 85,
+			},
+			{
+				spec: "90%",
+				label: `🚀 90% — 宽松保留档 (约 ${pctTokens(90)} 触发，尽可能保留原始对话记录)`,
+				isActive: ac.enabled && ac.mode === "percent" && ac.percent === 90,
+			},
+			{
+				spec: "native",
+				label: `🔧 native — Pi 原生默认 (固定预留末尾 ${formatCompactTokens(DEFAULT_COMPACTION_SETTINGS.reserveTokens)} 缓冲)`,
+				isActive: ac.enabled && ac.mode === "native",
+			},
+			{
+				spec: "__custom__",
+				label: `✏️ 自定义阈值... (输入任意百分比 ${MIN_PERCENT_THRESHOLD}%–${MAX_PERCENT_THRESHOLD}% 或 Token 数如 160k)`,
+				isActive:
+					ac.enabled &&
+					((ac.mode === "percent" && ![75, 80, 85, 90].includes(ac.percent ?? 0)) ||
+						ac.mode === "tokens"),
+			},
+			{
+				spec: "off",
+				label: "⏸️ off — 关闭自动压缩 (仅保留手动 /compact 与溢出恢复)",
+				isActive: !ac.enabled,
+			},
+		];
+
+		const items = presets.map((p) => ({
+			value: p.spec,
+			label: `${p.label}${p.isActive ? " ✓" : ""}`,
+		}));
+
+		const scopeTag = isProject ? "项目级 .pi/settings.json" : "全局 settings.json";
+		const title = `设置自动压缩阈值 Auto-Compact [${scopeTag}] (当前生效: ${ac.label})`;
+
+		const selectedSpec =
+			ctx.mode === "tui"
+				? await ctx.ui.custom<string | undefined>((tui, theme, keybindings, done) => {
+						let selectedIndex = Math.max(
+							0,
+							presets.findIndex((p) => p.isActive),
+						);
+						let list: SelectList | undefined;
+						return {
+							render(width: number) {
+								list = new SelectList(items, items.length, {
+									selectedPrefix: (text) => theme.fg("accent", text),
+									selectedText: (text) => theme.fg("accent", text),
+									description: (text) => theme.fg("muted", text),
+									scrollInfo: (text) => theme.fg("dim", text),
+									noMatch: () => theme.fg("muted", "  无匹配项"),
+								});
+								list.setSelectedIndex(selectedIndex);
+								list.onSelectionChange = (item) => {
+									selectedIndex = items.indexOf(item);
+								};
+								list.onSelect = (item) => done(item.value);
+								list.onCancel = () => done(undefined);
+								return [
+									truncateToWidth(theme.fg("accent", title), width),
+									...list.render(width),
+									truncateToWidth(
+										theme.fg("dim", "↑↓ 选择 · Enter 确认 · Esc 取消 (百分比随模型上下文窗口自动缩放)"),
+										width,
+									),
+								];
+							},
+							handleInput(data: string) {
+								if (
+									(["tui.select.up", "tui.select.down", "tui.select.confirm", "tui.select.cancel"] as const).some(
+										(action) => keybindings.matches(data, action),
+									)
+								) {
+									list?.handleInput(data);
+									tui.requestRender();
+								}
+							},
+							invalidate() {
+								list?.invalidate();
+							},
+						};
+					})
+				: await ctx.ui
+						.select(
+							title,
+							items.map((i) => i.label),
+						)
+						.then((picked) => items.find((i) => i.label === picked)?.value);
+
+		if (!selectedSpec) return;
+
+		if (selectedSpec === "__custom__") {
+			const customVal = await ctx.ui.input(
+				"输入自动压缩阈值 (推荐百分比，随模型窗口自动缩放):",
+				ac.mode === "percent" ? `${ac.percent}%` : ac.mode === "tokens" ? ac.label : "80%",
+			);
+			if (!customVal?.trim()) return;
+			await applyAutoCompactSetting(ctx, customVal.trim(), isProject);
+			return;
+		}
+
+		await applyAutoCompactSetting(ctx, selectedSpec, isProject);
+	};
+
+	const autoCompactCompletions = (prefix: string) => {
+		const trimmed = prefix.trim().toLowerCase();
+		const staticItems = [
+			{ value: "80%", label: "80% — 推荐平衡档 (随模型窗口自动缩放)" },
+			{ value: "75%", label: "75% — 积极精简档 (防超长会话注意力退化)" },
+			{ value: "85%", label: "85% — 标准水位档" },
+			{ value: "90%", label: "90% — 宽松保留档" },
+			{ value: "200k", label: "200k — 固定 Token 水位 (如在大窗口模型上控成本)" },
+			{ value: "status", label: "status — 查看当前自动压缩水位与剩余空间" },
+			{ value: "now", label: "now — 立即执行一次上下文压缩" },
+			{ value: "auto", label: "auto — 恢复 Pi 原生默认 (预留 16.4k 缓冲)" },
+			{ value: "off", label: "off — 关闭自动压缩" },
+			{ value: "-p 80%", label: "-p 80% — 为当前项目单独设置阈值" },
+		];
+		return staticItems.filter((item) => item.value.toLowerCase().startsWith(trimmed));
+	};
+
+	pi.registerCommand("autocompact", {
+		description: "查看或设置上下文自动压缩阈值 (如 /autocompact 80% 随模型窗口自动缩放、off 关闭、status 查看状态)",
+		getArgumentCompletions: autoCompactCompletions,
+		handler: autoCompactCommandHandler,
 	});
 }

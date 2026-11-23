@@ -66,7 +66,10 @@
 
 ---
 
-### 4. ⚡ 主模型 / 轻量模型双层架构与 `scout` 探索分流 (`compaction-model.ts` + `subagent/` + `permission-gate.ts` + `session-recall.ts`)
+### 4. ⚡ 主模型 / 轻量模型双层架构、自适应自动压缩与 `scout` 探索分流 (`compaction-model.ts` + `subagent/` + `permission-gate.ts` + `session-recall.ts`)
+- **百分比自适应自动压缩 (`/autocompact`)**：
+  - **百分比优先，随模型窗口自动缩放**：支持配置如 `"autoCompact": "80%"`（或通过 `/autocompact` 交互面板选择 `75%` / `80%` / `85%` / `90%` / 自定义 / `off`），动态按当前激活模型的真实 `contextWindow` 计算水位（200K 模型在 160K 触发，换 1M 新模型自动扩容至 800K 触发，绝不因旧阈值锁死更强模型）
+  - **任务边界无感触发 + 零 Prompt 污染**：仅在整轮任务完成后（`agent_settled`）触发，绝不在多步工具链执行中途打断推理；不注入任何 LLM Tool Schema 或 System Prompt 规则，对模型注意力 0 干扰
 - **统一轻量模型 (`/fast-model`)**：
   - 对标 Claude Code 的双模型设计：平时编码用主模型（`/model`），高频辅助任务统一配置一个便宜快速的轻量模型（`/fast-model`，如 Haiku / Flash，默认强制 `thinking: off`）
   - **一处配置，五处共用**：
@@ -87,7 +90,7 @@
 | `pretty-ui.ts` | 24-bit 流光呼吸灯、连续工具折叠、Write/Edit 独立 Diff 卡片、长粘贴/长输入折叠、富文本 Markdown、Compact 历史保留 |
 | `pretty-footer.ts` | 双行炫彩遥测状态栏 + `/context` 上下文 Token 拆解与微压缩省流统计面板 |
 | `session-recall.ts` | 压缩前 `#seq` 原文回溯 + 同项目跨会话历史检索 + `fastModel` 智能工作区窗口管理与位置感知微压缩（`session_recall` 工具 + `/recall` 命令） |
-| `compaction-model.ts` | 统一轻量模型配置（`/fast-model`）+ 语义状态保真压缩提示词（区分事实/假设、记录验证状态与失败路径），驱动压缩、分支摘要等 |
+| `compaction-model.ts` | 统一轻量模型（`/fast-model`）+ 百分比自适应自动压缩（`/autocompact`）+ 语义状态保真压缩提示词 |
 | `memory.ts` | 项目级（`.pi/MEMORY.md`）+ 全局（`~/.pi/agent/MEMORY.md`）持久记忆与 Auto Memory（200 行上限） |
 | `subagent/` + `agents/*.md` | 4 个专职子智能体：`scout`（轻量只读探索）、`planner`（架构规划）、`worker`（独立上下文执行）、`reviewer`（代码审查） |
 | `prompts/*.md` | 3 个组合工作流模板命令：`/scout-and-plan`（探索+规划）、`/implement`（探索+规划+实现）、`/implement-and-review`（实现+审查） |
@@ -149,7 +152,8 @@ pi install git+https://github.com/ThomasZB/pi-config.git
 | :--- | :--- |
 | `/reload` | 热重载所有扩展、主题、智能体与配置（并恢复完整历史视图） |
 | `/fast-model` | 交互式选择或查看全局轻量模型（统一用于 `/compact` 压缩、`scout` 探索、智能窗口微压缩、`/tree` 分支摘要与 Auto Mode 审核） |
-| `/context` | 打开彩色上下文占用拆解面板（查看 System / Tools / Messages / Tool Outputs 占比、微压缩节省 Token 数及 Top 5 占用项） |
+| `/autocompact` | 交互式设置上下文自动压缩水位（如 `/autocompact 80%` 随模型窗口自动缩放、`off` 关闭、`auto` 恢复默认、`status` 查看状态） |
+| `/context` | 打开彩色上下文占用拆解面板（查看 System / Tools / Messages / Tool Outputs 占比、自动压缩水位、微压缩节省 Token 数及 Top 5 占用项） |
 | `/auto-mode` | 查看或开关敏感命令 Auto Mode 智能审核（`on` / `off` / `status`） |
 | `/recall` | 查看回溯与智能窗口管理状态（`/recall smart on\|off` 开关 `fastModel` 筛选；`/recall ttl <分钟>` 设置缓存过期整理时间；`/recall compact [all]` 立即整理） |
 | `/fold` (`Ctrl+Alt+F`) | 一键展开/折叠输入框内的粘贴日志块，或展开/折叠对话中的多行用户输入 |

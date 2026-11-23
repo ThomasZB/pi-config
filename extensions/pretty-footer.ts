@@ -9,12 +9,14 @@
  * - /footer: Toggle between the pretty footer and Pi's default footer
  */
 
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import * as fs from "node:fs";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import {
 	DEFAULT_COMPACTION_SETTINGS,
 	type ExtensionAPI,
 	type ExtensionContext,
+	getAgentDir,
 	type ReadonlyFooterDataProvider,
 	type SessionEntry,
 	type Theme,
@@ -179,9 +181,131 @@ interface ContextBreakdown {
 	toolResultCount: number;
 	microCompactedCount: number;
 	microCompactedSavedTokens: number;
+	autoCompactEnabled: boolean;
+	autoCompactNote: string;
+	triggerTokens: number;
 	reserveTokens: number;
 	freeTokens: number;
 	topConsumers: ContextConsumerItem[];
+}
+
+function resolveContextAutoCompactInfo(
+	pi: ExtensionAPI,
+	cwd: string,
+	contextWindow: number,
+	model?: { provider: string; id: string },
+): { enabled: boolean; triggerTokens: number; reserveTokens: number; note: string } {
+	const safeWindow = contextWindow > 0 ? contextWindow : 200_000;
+	const maxSafeTrigger = Math.max(8_000, safeWindow - 8_192);
+
+	const readJson = (p: string): Record<string, any> | undefined => {
+		if (!fs.existsSync(p)) return undefined;
+		try {
+			const parsed = JSON.parse(fs.readFileSync(p, "utf-8").replace(/^\uFEFF/, ""));
+			return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed) ? parsed : undefined;
+		} catch {
+			return undefined;
+		}
+	};
+
+	const parseRule = (
+		raw: unknown,
+	): { mode: "off" | "native" } | { mode: "percent"; percent: number } | { mode: "tokens"; tokens: number } | undefined => {
+		if (raw === undefined || raw === null) return undefined;
+		if (typeof raw === "boolean") return { mode: raw ? "native" : "off" };
+		if (typeof raw === "number" && Number.isFinite(raw)) {
+			if (raw === 0) return { mode: "off" };
+			if (raw >= 15 && raw <= 97) return { mode: "percent", percent: Math.round(raw * 10) / 10 };
+			if (raw >= 8_000) return { mode: "tokens", tokens: Math.round(raw) };
+			return undefined;
+		}
+		if (typeof raw === "string") {
+			const lower = raw.trim().toLowerCase();
+			if (!lower) return undefined;
+			if (["off", "false", "disable", "disabled", "none", "0"].includes(lower)) return { mode: "off" };
+			if (["on", "true", "auto", "default", "native", "reset"].includes(lower)) return { mode: "native" };
+			const pct = lower.match(/^(\d+(?:\.\d+)?)\s*%$/);
+			if (pct) {
+				const v = Number.parseFloat(pct[1]);
+				return v >= 15 && v <= 97 ? { mode: "percent", percent: Math.round(v * 10) / 10 } : undefined;
+			}
+			const unit = lower.match(/^(\d+(?:\.\d+)?)\s*([km])$/);
+			if (unit) {
+				const v = Math.round(Number.parseFloat(unit[1]) * (unit[2] === "m" ? 1_000_000 : 1_000));
+				return v >= 8_000 ? { mode: "tokens", tokens: v } : undefined;
+			}
+			if (/^\d+(?:\.\d+)?$/.test(lower)) {
+				const v = Number.parseFloat(lower);
+				if (v === 0) return { mode: "off" };
+				if (v >= 15 && v <= 97) return { mode: "percent", percent: Math.round(v * 10) / 10 };
+				if (v >= 8_000) return { mode: "tokens", tokens: Math.round(v) };
+			}
+			return undefined;
+		}
+		if (typeof raw === "object" && !Array.isArray(raw)) {
+			const obj = raw as { enabled?: boolean; threshold?: unknown };
+			if (obj.enabled === false) return { mode: "off" };
+			if (obj.threshold !== undefined) return parseRule(obj.threshold);
+			if (obj.enabled === true) return { mode: "native" };
+		}
+		return undefined;
+	};
+
+	const proj = readJson(join(cwd, ".pi", "settings.json"));
+	const glob = readJson(join(getAgentDir(), "settings.json"));
+	const modelKey = model ? `${model.provider}/${model.id}` : undefined;
+	const nativeReserve =
+		(modelKey ? proj?.compaction?.modelOverrides?.[modelKey]?.reserveTokens : undefined) ??
+		proj?.compaction?.reserveTokens ??
+		(modelKey ? glob?.compaction?.modelOverrides?.[modelKey]?.reserveTokens : undefined) ??
+		glob?.compaction?.reserveTokens ??
+		DEFAULT_COMPACTION_SETTINGS.reserveTokens;
+
+	const rule =
+		parseRule(pi.getFlag("autocompact")) ??
+		parseRule(process.env.PI_AUTOCOMPACT ?? process.env.PI_AUTOCOMPACT_PCT) ??
+		parseRule(proj?.autoCompact) ??
+		parseRule(glob?.autoCompact) ??
+		(proj?.compaction?.enabled === false || glob?.compaction?.enabled === false
+			? { mode: "off" as const }
+			: { mode: "native" as const });
+
+	if (rule.mode === "off") {
+		return {
+			enabled: false,
+			triggerTokens: safeWindow,
+			reserveTokens: 0,
+			note: "自动压缩已关闭 (/autocompact off)",
+		};
+	}
+	if (rule.mode === "percent") {
+		const triggerTokens = Math.max(8_000, Math.min(Math.round((rule.percent / 100) * safeWindow), maxSafeTrigger));
+		const reserveTokens = Math.max(0, safeWindow - triggerTokens);
+		return {
+			enabled: true,
+			triggerTokens,
+			reserveTokens,
+			note: `阈值 ${rule.percent}% (~${formatTokens(triggerTokens)} 触发，预留 ${formatTokens(reserveTokens)})`,
+		};
+	}
+	if (rule.mode === "tokens") {
+		const triggerTokens = Math.max(8_000, Math.min(rule.tokens, maxSafeTrigger));
+		const reserveTokens = Math.max(0, safeWindow - triggerTokens);
+		return {
+			enabled: true,
+			triggerTokens,
+			reserveTokens,
+			note: `阈值 ${formatTokens(triggerTokens)} (预留 ${formatTokens(reserveTokens)})`,
+		};
+	}
+	const triggerTokens = Math.max(8_000, safeWindow - nativeReserve);
+	const reserveTokens = Math.max(0, safeWindow - triggerTokens);
+	return {
+		enabled: true,
+		triggerTokens,
+		reserveTokens,
+		note: `原生默认 (~${formatTokens(triggerTokens)} 触发，预留 ${formatTokens(reserveTokens)})`,
+	};
 }
 
 function computeContextBreakdown(pi: ExtensionAPI, ctx: ExtensionContext): ContextBreakdown {
@@ -314,7 +438,8 @@ function computeContextBreakdown(pi: ExtensionAPI, ctx: ExtensionContext): Conte
 	);
 	const microCompactedSavedTokens = Math.round(rawMicroCompactedSaved * scale);
 
-	const reserveTokens = DEFAULT_COMPACTION_SETTINGS.reserveTokens;
+	const acInfo = resolveContextAutoCompactInfo(pi, ctx.cwd, contextWindow, model);
+	const reserveTokens = acInfo.reserveTokens;
 	const freeTokens = Math.max(0, contextWindow - usedTokens);
 
 	const topConsumers = rawConsumers
@@ -340,6 +465,9 @@ function computeContextBreakdown(pi: ExtensionAPI, ctx: ExtensionContext): Conte
 		toolResultCount,
 		microCompactedCount,
 		microCompactedSavedTokens,
+		autoCompactEnabled: acInfo.enabled,
+		autoCompactNote: acInfo.note,
+		triggerTokens: acInfo.triggerTokens,
 		reserveTokens,
 		freeTokens,
 		topConsumers,
@@ -686,7 +814,7 @@ export default function prettyFooterExtension(pi: ExtensionAPI) {
 							"▒",
 							"Autocompact Buffer",
 							Math.min(bd.freeTokens, bd.reserveTokens),
-							`触发自动压缩预留水位 (${formatTokens(bd.reserveTokens)})`,
+							bd.autoCompactNote,
 						),
 						width,
 					),
@@ -697,7 +825,11 @@ export default function prettyFooterExtension(pi: ExtensionAPI) {
 							"░",
 							"Free Space",
 							Math.max(0, bd.freeTokens - bd.reserveTokens),
-							`距离自动压缩还剩 ~${formatTokens(Math.max(0, bd.freeTokens - bd.reserveTokens))}`,
+							!bd.autoCompactEnabled
+								? `距离窗口上限还剩 ~${formatTokens(bd.freeTokens)}`
+								: bd.usedTokens >= bd.triggerTokens
+									? "已达自动压缩水位，将在本轮空闲后自动压缩"
+									: `距离自动压缩还剩 ~${formatTokens(Math.max(0, bd.triggerTokens - bd.usedTokens))}`,
 						),
 						width,
 					),
