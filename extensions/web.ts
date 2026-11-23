@@ -276,6 +276,57 @@ function parseRedditAtomFeed(xml: string): { title: string; content: string } | 
 	};
 }
 
+function isPrivateOrMetadataIPv4(ip: string): boolean {
+	const parts = ip.split(".").map((n) => Number(n));
+	if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+	const [a, b] = parts;
+	if (a === 0 || a === 10 || a === 127) return true;
+	if (a === 169 && b === 254) return true; // Link-local / cloud metadata (169.254.169.254)
+	if (a === 172 && b >= 16 && b <= 31) return true;
+	if (a === 192 && b === 168) return true;
+	if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT / Alibaba Cloud metadata (100.100.100.200)
+	return false;
+}
+
+function checkBlockedFetchUrl(rawUrl: string): string | null {
+	let parsed: URL;
+	try {
+		parsed = new URL(rawUrl);
+	} catch {
+		return "invalid URL";
+	}
+	if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+		return `unsupported protocol "${parsed.protocol}"`;
+	}
+	const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+	if (
+		host === "localhost" ||
+		host.endsWith(".localhost") ||
+		host.endsWith(".local") ||
+		host === "metadata.google.internal" ||
+		host === "metadata.goog"
+	) {
+		return `local/metadata host "${host}"`;
+	}
+	if (/^\d+\.\d+\.\d+\.\d+$/.test(host) && isPrivateOrMetadataIPv4(host)) {
+		return `private/metadata IP "${host}"`;
+	}
+	// IPv6 loopback, unspecified, ULA (fc00::/7), link-local (fe80::/10), IPv4-mapped
+	if (host.includes(":")) {
+		if (host === "::1" || host === "::" || host === "0:0:0:0:0:0:0:1") {
+			return `loopback IPv6 "${host}"`;
+		}
+		if (/^(fc|fd)[0-9a-f]{2}:/i.test(host) || /^fe[89ab][0-9a-f]:/i.test(host)) {
+			return `private/link-local IPv6 "${host}"`;
+		}
+		const mapped = host.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/i);
+		if (mapped && isPrivateOrMetadataIPv4(mapped[1])) {
+			return `private/metadata IPv4-mapped IPv6 "${host}"`;
+		}
+	}
+	return null;
+}
+
 export default function webExtension(pi: ExtensionAPI): void {
 	// =========================================================================
 	// 1. web_search tool
@@ -664,8 +715,20 @@ export default function webExtension(pi: ExtensionAPI): void {
 				}
 			}
 
-			// 3. Fallback: Direct HTTP fetch (supports raw files, JSON APIs, localhost, or sites blocked by DeepSeek Fetch)
+			// 3. Fallback: Direct HTTP fetch (with SSRF guard against private/metadata addresses)
 			try {
+				const allowPrivate =
+					process.env.PI_WEB_FETCH_ALLOW_PRIVATE === "1" ||
+					process.env.PI_WEB_FETCH_ALLOW_PRIVATE === "true";
+				if (!allowPrivate) {
+					const blockedReason = checkBlockedFetchUrl(url);
+					if (blockedReason) {
+						throw new Error(
+							`Blocked direct fetch to ${blockedReason}. Use bash/curl for local services or set PI_WEB_FETCH_ALLOW_PRIVATE=1.`,
+						);
+					}
+				}
+
 				const response = await fetchWithRetry(
 					url,
 					{
@@ -678,6 +741,13 @@ export default function webExtension(pi: ExtensionAPI): void {
 					},
 					signal,
 				);
+
+				if (!allowPrivate && response.url) {
+					const redirectBlocked = checkBlockedFetchUrl(response.url);
+					if (redirectBlocked) {
+						throw new Error(`Blocked redirect to ${redirectBlocked}.`);
+					}
+				}
 
 				if (!response.ok) {
 					throw new Error(`HTTP ${response.status} ${response.statusText}`);

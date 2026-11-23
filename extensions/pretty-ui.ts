@@ -663,6 +663,38 @@ class InteractiveThinkingBlock implements Component {
 	}
 }
 
+function createPrettyMarkdownTransform(
+	messageType: "assistant" | "assistant-thinking" | "summary",
+	isStreaming: () => boolean,
+	transformers: unknown,
+	messageId?: string,
+	timestamp?: number,
+): ((markdown: string, availableWidth: number) => string) | undefined {
+	if (!Array.isArray(transformers) || transformers.length === 0) return undefined;
+	return (markdown: string, availableWidth: number) => {
+		let transformedMarkdown = markdown;
+		const context = {
+			messageType,
+			isStreaming: isStreaming(),
+			availableWidth,
+			messageId,
+			timestamp,
+		};
+		for (const transformer of transformers) {
+			if (typeof transformer !== "function") continue;
+			try {
+				const transformed = transformer(transformedMarkdown, context);
+				if (typeof transformed === "string") {
+					transformedMarkdown = transformed;
+				}
+			} catch {
+				// Keep the current Markdown and continue with the next transformer.
+			}
+		}
+		return transformedMarkdown;
+	};
+}
+
 function installCompactThinkingRenderer(): void {
 	const proto = AssistantMessageComponent.prototype as any;
 
@@ -719,7 +751,13 @@ function installCompactThinkingRenderer(): void {
 				ensureTopSpacer();
 				this.contentContainer.addChild(
 					new Markdown(content.text.trim(), this.outputPad, 0, this.markdownTheme, undefined, {
-						transform: undefined,
+						transform: createPrettyMarkdownTransform(
+							"assistant",
+							() => this.isStreaming,
+							this.markdownTransformers,
+							this.messageId,
+							this.timestamp,
+						),
 					}),
 				);
 			} else if (content.type === "thinking") {
@@ -2275,7 +2313,7 @@ class ArrowPromptEditor extends CustomEditor {
 		return `${leftPart}${this.borderColor("─".repeat(padCount))}${rightSegment}`;
 	}
 
-	override render(width: number): string[] {
+	override render(width: number): readonly string[] {
 		if (width <= PROMPT_PREFIX_WIDTH + 2) {
 			return super.render(width);
 		}
@@ -2431,8 +2469,8 @@ function installCollapsibleUserMessageRenderer(): void {
 		getGlobalState().tui?.requestRender();
 	};
 
-	userProto.render = function (width: number): string[] {
-		const lines: string[] = origUserRender.call(this, width);
+	userProto.render = function (width: number): readonly string[] {
+		const lines: readonly string[] = origUserRender.call(this, width);
 		if (!compactToolsEnabled || lines.length < 3) {
 			return lines;
 		}
@@ -2635,7 +2673,7 @@ function installFullHistoryPreserver() {
 		compProto.__origHandleMouse = compProto.handleMouse;
 	}
 
-	compProto.render = function (width: number): string[] {
+	compProto.render = function (width: number): readonly string[] {
 		const hovered = isHovered(this);
 		const pad = " ".repeat(Math.max(0, this.outputPad ?? 1));
 		const innerWidth = Math.max(20, width - visibleWidth(pad) * 2);
@@ -2667,7 +2705,22 @@ function installFullHistoryPreserver() {
 			return [topRule, headerLine, bottomRule];
 		}
 
-		const md = new Markdown(String(this.message?.summary ?? "").trim(), 0, 0, this.markdownTheme ?? getMarkdownTheme());
+		const md = new Markdown(
+			String(this.message?.summary ?? "").trim(),
+			0,
+			0,
+			this.markdownTheme ?? getMarkdownTheme(),
+			undefined,
+			{
+				transform: createPrettyMarkdownTransform(
+					"summary",
+					() => false,
+					this.markdownTransformers,
+					this.messageId,
+					this.timestamp,
+				),
+			},
+		);
 		const mdLines = md.render(Math.max(16, ruleWidth - 4));
 		const sepLine = `${pad}${borderColor(`├${"─".repeat(Math.max(1, ruleWidth - 2))}┤`)}`;
 		const bodyLines = mdLines.map((l: string) => `${pad}${borderColor("│")} ${l}`);
@@ -2718,16 +2771,76 @@ export default function prettyUiExtension(pi: ExtensionAPI) {
 	});
 
 	// Detect & strip mid-stream upstream retries / continuations from local proxies (e.g. magpie / 127.0.0.1:3425)
+	// SAFETY INVARIANT: Never blindly wipe already-streamed assistant text on a silence timeout (`>2.2s`),
+	// because Magpie's `(*continuation)` (and normal network jitter) usually *continues* from the cutoff point
+	// rather than restarting from scratch. Furthermore, whenever any mid-stream reset DOES happen, preserve
+	// the pre-reset text in a fallback snapshot so if the post-reset output is only a short tail fragment,
+	// we automatically restore/merge the prefix on `message_end` instead of permanently losing user output.
 	let activeStreamContent: any[] | undefined;
 	let activeStreamChunkId: string | undefined;
 	let hasStreamedTextInTurn = false;
+	let preservedStreamTextSnapshots: string[] = [];
+	let preservedStreamThinkingSnapshots: string[] = [];
+	let pendingSilenceCheck = false;
+	let pendingSilenceBuffer = "";
 	let lastTextDeltaAt = 0;
+
+	const getStreamText = (content: any[] | undefined): string => {
+		if (!Array.isArray(content)) return "";
+		return content
+			.filter((b) => b && b.type === "text" && typeof b.text === "string")
+			.map((b) => b.text)
+			.join("");
+	};
+
+	const getStreamThinking = (content: any[] | undefined): string => {
+		if (!Array.isArray(content)) return "";
+		return content
+			.filter((b) => b && b.type === "thinking" && typeof b.thinking === "string")
+			.map((b) => b.thinking)
+			.join("");
+	};
+
+	const snapshotAndResetStreamBlocks = (includeToolCalls: boolean) => {
+		if (!Array.isArray(activeStreamContent)) return;
+		const existingText = getStreamText(activeStreamContent);
+		if (existingText.trim().length > 0) {
+			preservedStreamTextSnapshots.push(existingText);
+		}
+		const existingThinking = getStreamThinking(activeStreamContent);
+		if (existingThinking.trim().length > 0) {
+			preservedStreamThinkingSnapshots.push(existingThinking);
+		}
+		for (const block of activeStreamContent) {
+			if (block && block.type === "text") {
+				block.text = "";
+			} else if (block && block.type === "thinking") {
+				block.thinking = "";
+			} else if (includeToolCalls && block && block.type === "toolCall") {
+				block.id = "";
+				block.partialArgs = "";
+				block.arguments = {};
+			}
+		}
+	};
+
+	const isDuplicateDraftRestart = (existingFullText: string, incomingProbe: string): boolean => {
+		const existingTrimmed = existingFullText.trimStart();
+		const probeTrimmed = incomingProbe.trimStart();
+		if (existingTrimmed.length < 24 || probeTrimmed.length < 16) return false;
+		const compareLen = Math.min(24, existingTrimmed.length, probeTrimmed.length);
+		return existingTrimmed.slice(0, compareLen) === probeTrimmed.slice(0, compareLen);
+	};
 
 	pi.on("message_start", async (event: any) => {
 		if (event?.message?.role === "assistant" && Array.isArray(event.message.content)) {
 			activeStreamContent = event.message.content;
 			activeStreamChunkId = undefined;
 			hasStreamedTextInTurn = false;
+			preservedStreamTextSnapshots = [];
+			preservedStreamThinkingSnapshots = [];
+			pendingSilenceCheck = false;
+			pendingSilenceBuffer = "";
 			lastTextDeltaAt = 0;
 		}
 	});
@@ -2743,44 +2856,62 @@ export default function prettyUiExtension(pi: ExtensionAPI) {
 		const hasContentDelta = typeof delta?.content === "string" && delta.content.length > 0;
 
 		const idChangedMidStream = Boolean(chunkId && activeStreamChunkId && chunkId !== activeStreamChunkId);
-		const roleRestartedMidStream = Boolean(hasStreamedTextInTurn && delta?.role === "assistant");
 		const reasoningRestartedAfterText = Boolean(
 			hasStreamedTextInTurn &&
 				((typeof delta?.reasoning_content === "string" && delta.reasoning_content.length > 0) ||
 					(typeof delta?.reasoning === "string" && delta.reasoning.length > 0) ||
 					(typeof delta?.reasoning_text === "string" && delta.reasoning_text.length > 0)),
 		);
-		// magpie's (*Server).streamTranslated + (*continuation).again aborts after 1.0s idle and starts a new
-		// upstream Gemini request (whose hidden thinking phase takes 3.5s–20s), reusing the same chunk.id.
-		const continuationRestartAfterSilence = Boolean(
-			hasStreamedTextInTurn && hasContentDelta && lastTextDeltaAt > 0 && now - lastTextDeltaAt > 2200,
-		);
 
+		// When a silence gap (>2.2s) or a mid-stream `role: "assistant"` occurs, DO NOT wipe immediately!
+		// Instead, enter `pendingSilenceCheck` and inspect the incoming text tokens: only if they clearly
+		// repeat the very beginning of the already-streamed draft is it a full-draft restart; otherwise it
+		// is a normal continuation (e.g. Magpie `(*continuation).unecho`) and must be appended intact.
 		if (
-			idChangedMidStream ||
-			roleRestartedMidStream ||
-			reasoningRestartedAfterText ||
-			continuationRestartAfterSilence
+			hasStreamedTextInTurn &&
+			((hasContentDelta && lastTextDeltaAt > 0 && now - lastTextDeltaAt > 2200) || delta?.role === "assistant")
 		) {
-			for (const block of activeStreamContent) {
-				if (block && block.type === "text") {
-					block.text = "";
-				} else if (block && block.type === "thinking") {
-					block.thinking = "";
-				} else if (block && block.type === "toolCall") {
-					block.id = "";
-					block.partialArgs = "";
-					block.arguments = {};
-				}
-			}
+			pendingSilenceCheck = true;
+			pendingSilenceBuffer = "";
+		}
+
+		if (idChangedMidStream || reasoningRestartedAfterText) {
+			snapshotAndResetStreamBlocks(true);
 			activeStreamChunkId = chunkId;
 			hasStreamedTextInTurn = false;
+			pendingSilenceCheck = false;
+			pendingSilenceBuffer = "";
 			lastTextDeltaAt = 0;
 		} else if (chunkId && !activeStreamChunkId) {
 			activeStreamChunkId = chunkId;
 		}
 
 		if (hasContentDelta) {
+			if (pendingSilenceCheck) {
+				const existingText = getStreamText(activeStreamContent);
+				pendingSilenceBuffer += delta.content;
+				if (isDuplicateDraftRestart(existingText, pendingSilenceBuffer)) {
+					// Confirmed duplicate full-draft restart from the beginning:
+					// replace the old draft with the buffered restart prefix accrued before this chunk.
+					const priorRestartPrefix = pendingSilenceBuffer.slice(
+						0,
+						pendingSilenceBuffer.length - delta.content.length,
+					);
+					snapshotAndResetStreamBlocks(false);
+					for (const block of activeStreamContent) {
+						if (block && block.type === "text") {
+							block.text = priorRestartPrefix;
+							break;
+						}
+					}
+					pendingSilenceCheck = false;
+					pendingSilenceBuffer = "";
+				} else if (pendingSilenceBuffer.trimStart().length >= 24) {
+					// Not a duplicate prefix -> it's a normal continuation, keep everything intact!
+					pendingSilenceCheck = false;
+					pendingSilenceBuffer = "";
+				}
+			}
 			hasStreamedTextInTurn = true;
 			lastTextDeltaAt = now;
 		}
@@ -2808,10 +2939,49 @@ export default function prettyUiExtension(pi: ExtensionAPI) {
 		}
 	});
 
-	pi.on("message_end", async () => {
+	pi.on("message_end", async (event: any) => {
+		if (event?.message?.role && event.message.role !== "assistant") {
+			return;
+		}
+		// Final safety net before the assistant message is persisted to `.jsonl`:
+		// If a mid-stream reset happened (`preservedStreamTextSnapshots` non-empty) and the post-reset
+		// text is NOT a duplicate restart of the preserved prefix (i.e. it was actually a continuation tail
+		// or the reset truncated the response), prepend the preserved text so it is never lost forever.
+		if (Array.isArray(activeStreamContent) && preservedStreamTextSnapshots.length > 0) {
+			const finalText = getStreamText(activeStreamContent);
+			const preservedPrefix = preservedStreamTextSnapshots.join("");
+			if (
+				preservedPrefix.length > 0 &&
+				!isDuplicateDraftRestart(preservedPrefix, finalText) &&
+				!finalText.startsWith(preservedPrefix.slice(0, Math.min(32, preservedPrefix.length)))
+			) {
+				for (const block of activeStreamContent) {
+					if (block && block.type === "text") {
+						block.text = preservedPrefix + finalText;
+						break;
+					}
+				}
+			}
+		}
+		if (Array.isArray(activeStreamContent) && preservedStreamThinkingSnapshots.length > 0) {
+			const finalThinking = getStreamThinking(activeStreamContent);
+			if (!finalThinking.trim()) {
+				const preservedThinking = preservedStreamThinkingSnapshots.join("\n");
+				for (const block of activeStreamContent) {
+					if (block && block.type === "thinking") {
+						block.thinking = preservedThinking;
+						break;
+					}
+				}
+			}
+		}
 		activeStreamContent = undefined;
 		activeStreamChunkId = undefined;
 		hasStreamedTextInTurn = false;
+		preservedStreamTextSnapshots = [];
+		preservedStreamThinkingSnapshots = [];
+		pendingSilenceCheck = false;
+		pendingSilenceBuffer = "";
 		lastTextDeltaAt = 0;
 	});
 

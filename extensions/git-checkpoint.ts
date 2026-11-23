@@ -7,22 +7,24 @@
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
+const MAX_CHECKPOINTS = 50;
+
 export default function (pi: ExtensionAPI) {
 	const checkpoints = new Map<string, string>();
-	let currentEntryId: string | undefined;
 
-	// Track the current entry ID when user messages are saved
-	pi.on("tool_result", async (_event, ctx) => {
-		const leaf = ctx.sessionManager.getLeafEntry();
-		if (leaf) currentEntryId = leaf.id;
-	});
+	pi.on("turn_start", async (_event, ctx) => {
+		const entryId = ctx.sessionManager.getLeafEntry()?.id;
+		if (!entryId) return;
 
-	pi.on("turn_start", async () => {
 		// Create a git stash entry before LLM makes changes
-		const { stdout } = await pi.exec("git", ["stash", "create"]);
+		const { stdout, code } = await pi.exec("git", ["stash", "create"]);
 		const ref = stdout.trim();
-		if (ref && currentEntryId) {
-			checkpoints.set(currentEntryId, ref);
+		if (code === 0 && ref) {
+			checkpoints.set(entryId, ref);
+			if (checkpoints.size > MAX_CHECKPOINTS) {
+				const oldestKey = checkpoints.keys().next().value;
+				if (oldestKey !== undefined) checkpoints.delete(oldestKey);
+			}
 		}
 	});
 
@@ -41,13 +43,21 @@ export default function (pi: ExtensionAPI) {
 		]);
 
 		if (choice?.startsWith("Yes")) {
-			await pi.exec("git", ["stash", "apply", ref]);
-			ctx.ui.notify("Code restored to checkpoint", "info");
+			const res = await pi.exec("git", ["stash", "apply", ref]);
+			if (res.code === 0) {
+				ctx.ui.notify("Code restored to checkpoint", "info");
+			} else {
+				const detail = res.stderr.trim() || res.stdout.trim() || `exit code ${res.code}`;
+				ctx.ui.notify(`Failed to restore checkpoint: ${detail}`, "warning");
+			}
 		}
 	});
 
-	pi.on("agent_settled", async () => {
-		// Clear checkpoints after the full agent run completes
+	pi.on("session_switch", async () => {
+		checkpoints.clear();
+	});
+
+	pi.on("session_shutdown", async () => {
 		checkpoints.clear();
 	});
 }

@@ -351,12 +351,26 @@ export default function permissionGateExtension(pi: ExtensionAPI) {
 
 			if (sub === "on" || sub === "off") {
 				const enabled = sub === "on";
-				await withFileMutationQueue(settingsPath, async () => {
-					const data = readJsonSettings(settingsPath) ?? {};
-					data.autoMode = enabled;
-					await fs.promises.mkdir(path.dirname(settingsPath), { recursive: true });
-					await fs.promises.writeFile(settingsPath, `${JSON.stringify(data, null, 2)}\n`, "utf-8");
-				});
+				try {
+					await withFileMutationQueue(settingsPath, async () => {
+						let data: RawSettings = {};
+						if (fs.existsSync(settingsPath)) {
+							const raw = await fs.promises.readFile(settingsPath, "utf-8");
+							const parsed = JSON.parse(raw.replace(/^\uFEFF/, ""));
+							if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+								throw new Error("settings.json 根节点不是 JSON 对象");
+							}
+							data = parsed as RawSettings;
+						}
+						data.autoMode = enabled;
+						await fs.promises.mkdir(path.dirname(settingsPath), { recursive: true });
+						await fs.promises.writeFile(settingsPath, `${JSON.stringify(data, null, 2)}\n`, "utf-8");
+					});
+				} catch (err) {
+					const msg = err instanceof Error ? err.message : String(err);
+					ctx.ui.notify(`⚠️ 无法更新 ${settingsPath}（已中止写入以防覆盖原有配置）: ${msg}`, "error");
+					return;
+				}
 				ctx.ui.notify(
 					enabled
 						? "🛡️ Auto Mode 已开启：项目内符合意图的敏感命令将由轻量模型自动审核放行"
