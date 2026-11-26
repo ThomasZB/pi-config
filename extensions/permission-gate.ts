@@ -326,6 +326,7 @@ export default function permissionGateExtension(pi: ExtensionAPI) {
 		const choice = await ctx.ui.select(
 			`⚠️ 敏感命令确认 (${askReason}):\n\n  ${command}\n\n是否允许执行？`,
 			["允许 (Yes)", "拒绝 (No)"],
+			{ blockedKind: "permission" },
 		);
 
 		if (choice !== "允许 (Yes)") {
