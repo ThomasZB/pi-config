@@ -34,18 +34,26 @@ const RISKY_PATTERNS: readonly RegExp[] = [
 	/\brm\s+(-[a-zA-Z]*[rf][a-zA-Z]*|--recursive|--force)\b/i,
 	/\bsudo\b/i,
 	/\b(chmod|chown)\b.*777/i,
-	/\bgit\s+(reset\s+--hard|clean\s+-[a-zA-Z]*f|push\s+[^\n;]*(-f|--force)| branch\s+-D)\b/i,
-	/\b(curl|wget)\b[^\n|]*\|\s*(sh|bash|zsh)\b/i,
-	/\b(mkfs|dd\s+if=)\b/i,
+	/\bgit\s+(reset\s+--hard|clean\s+(-[a-zA-Z]*f[a-zA-Z]*|--force)|push\b[^\n;|&]*(\s-[a-zA-Z]*f[a-zA-Z]*\b|\s--force\b|\s\+\S))/i,
+	// Case-sensitive: `-d` is the safe delete, `-D` the forced one.
+	/\bgit\s+branch\b[^\n;|&]*\s(-D\b|--delete\s+--force\b|--force\s+--delete\b)/,
+	// Discarding working-tree changes wholesale.
+	/\bgit\s+(checkout\s+(--\s+)?\.\/?|restore\b(?![^\n;|&]*--staged)[^\n;|&]*\s\.\/?)(\s|$|;|&|\|)/i,
+	/\bfind\b[^\n;|&]*\s-delete\b/i,
+	/\b(curl|wget)\b[^\n|]*\|\s*(sudo\s+)?(sh|bash|zsh)\b/i,
+	/\bmkfs(\.\w+)?\b/i,
+	/\bdd\s+[^\n;|&]*\b(if|of)=/i,
 ];
 
 /**
  * Catastrophic patterns that Auto Mode will NEVER auto-approve (always prompt or block).
+ * Checked on their own, not only after a RISKY pattern matched.
  */
 const HARD_ASK_PATTERNS: readonly RegExp[] = [
-	/\brm\s+(-[a-zA-Z]*[rf][a-zA-Z]*|--recursive|--force)\s+(\/|~|\$HOME|\$\{HOME\}|\.\.|\.\.\/|\.git(\/|$))(\s|$|;|\|)/i,
+	/\brm\s+((-[a-zA-Z]+|--[a-z-]+)\s+)*(-[a-zA-Z]*[rf][a-zA-Z]*|--recursive|--force)\s+((-[a-zA-Z]+|--[a-z-]*)\s+)*(\/|~|\$HOME|\$\{HOME\}|\.\.|\.git)\/?\*?(\s|$|;|\||&)/i,
 	/\bsudo\s+rm\b/i,
-	/\b(mkfs|dd\s+if=[^\n]*of=\/dev\/)\b/i,
+	/\bmkfs(\.\w+)?\b/i,
+	/\bdd\s+[^\n;|&]*\bof=\/dev\//i,
 ];
 
 interface RawSettings {
@@ -299,10 +307,9 @@ export default function permissionGateExtension(pi: ExtensionAPI) {
 		const command = String(event.input.command ?? "");
 		if (!command.trim()) return undefined;
 
-		const isRisky = RISKY_PATTERNS.some((p) => p.test(command));
-		if (!isRisky) return undefined;
-
 		const isHardAsk = HARD_ASK_PATTERNS.some((p) => p.test(command));
+		const isRisky = isHardAsk || RISKY_PATTERNS.some((p) => p.test(command));
+		if (!isRisky) return undefined;
 		let askReason = "触及系统或核心仓库高危边界";
 
 		if (!isHardAsk && isAutoModeEnabled(ctx.cwd)) {
