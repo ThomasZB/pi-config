@@ -20,11 +20,19 @@
  *      (without aborting multi-step tool loops) with `agent_settled` fallback,
  *      while intercepting `session_before_compact` so `/autocompact off` and
  *      high thresholds take effect immediately.
+ *    - Every compaction aims well below the trigger: the recent tail it keeps is
+ *      sized to the room the trigger leaves after the system prompt, the tools and
+ *      the summary, and halved while the projected context misses the target. When
+ *      only the last step's tool results would keep the context high, a mid-turn
+ *      compaction waits one step for a cut after them. After a compaction the next
+ *      one waits for the context to grow, unless it would free as much.
  *    - Zero LLM tool schema / system-prompt overhead.
  *
  * 3. Unified lightweight model (`/fast-model`) for context compaction and branch
- *    summarization, while preserving 100% of Pi's native summarization format,
- *    split-turn handling, and cumulative `<read-files>` / `<modified-files>` tracking.
+ *    summarization, while preserving Pi's native summarization format, split-turn
+ *    handling, and cumulative `<read-files>` / `<modified-files>` tracking (all
+ *    modified files, the most recent read ones; the previous summary's lists are
+ *    removed before it is updated, so they are never copied twice).
  *
  * Configuration in `~/.pi/agent/settings.json` or `.pi/settings.json`:
  * ```json
@@ -75,7 +83,8 @@ const SEMANTIC_STATE_COMPACTION_GUIDELINES = `Follow these state-preservation ru
 2. Track Verification Status: For completed or ongoing file changes in Progress, note exact paths/symbols AND verification status (e.g. tested & passing, typechecked only, untested, or uncommitted).
 3. Record Failed Paths & Ruled-Out Ideas: In Key Decisions or Blocked, briefly note approaches or commands that were tried and failed (and why) so the next turn does not repeat dead ends.
 4. Concrete Next Steps & Done Criteria: List remaining subgoals in execution order, specify the immediate next command or edit, and state the condition for completion.
-5. Pointers Over Hallucination: Tool outputs above may be truncated. Never invent missing logs, metrics, or code—record exact known values/locations in Critical Context and note how to retrieve omitted details (e.g. \`session_recall\` search/read or a narrow file/command check).`;
+5. Pointers Over Hallucination: Tool outputs above may be truncated. Never invent missing logs, metrics, or code—record exact known values/locations in Critical Context and note how to retrieve omitted details (e.g. \`session_recall\` search/read or a narrow file/command check).
+6. Stay Compact: Keep the whole summary within about 3,000 tokens. When updating a previous summary, condense older completed work and settled details into one-line entries instead of carrying them over verbatim; never drop exact paths, identifiers, open problems, or next steps. Do not write <read-files> or <modified-files> lists: they are appended automatically.`;
 
 function mergeCompactionInstructions(customInstructions?: string): string {
 	const trimmed = customInstructions?.trim();
@@ -132,8 +141,32 @@ const MIN_TOKEN_THRESHOLD = 8_000;
 const MAX_FIXED_TOKEN_WINDOW_RATIO = 0.8;
 /** Minimum output/prompt headroom reserved so the summarization call itself does not overflow */
 const MIN_SUMMARY_HEADROOM_TOKENS = 8_192;
-/** Minimum new token growth required after an auto-compaction before triggering again */
+/** Floor of the growth steps below */
 const MIN_RECOMPACT_GROWTH_TOKENS = 4_000;
+/**
+ * Growth step, as a share of the trigger. After an auto-compaction the next one waits until
+ * the context has grown by one step past what the compaction left, unless it would itself
+ * free a step: a compaction that cannot get the context down is not repeated at every tool
+ * call. After a mid-turn compaction fails, the context must grow by one step before the next
+ * try, doubling with each further failure in a row: a failing summary model is not handed
+ * the whole history again at every tool call.
+ */
+const RECOMPACT_GROWTH_RATIO = 0.1;
+/**
+ * The recent messages a compaction keeps verbatim take at most this share of the room the
+ * trigger leaves after the system prompt, the tools and the summary (and never more than
+ * pi's `keepRecentTokens`): on a small window or under a large system prompt the kept tail
+ * shrinks with the room instead of leaving the context above the trigger.
+ */
+const KEEP_RECENT_ROOM_SHARE = 0.25;
+/** A compaction aims to leave the context below this share of the trigger */
+const POST_COMPACT_TARGET_RATIO = 0.6;
+/** Times the kept tail is halved, at most, while the projected context misses that target */
+const MAX_KEEP_HALVINGS = 4;
+/** Size assumed for a summary before it is written (or the previous one's, when larger) */
+const SUMMARY_ESTIMATE_TOKENS = 2_000;
+/** A summary lists every modified file but only the most recently read of the files only read */
+const MAX_LISTED_READ_FILES = 40;
 
 type ParsedAutoCompactRule =
 	| { mode: "off"; customInstructions?: string }
@@ -151,6 +184,11 @@ interface ResolvedAutoCompactConfig {
 	triggerTokens: number;
 	/** Effective buffer tokens (contextWindow - triggerTokens) */
 	reserveTokens: number;
+	/**
+	 * Context size at which a compaction can no longer wait for a better cut: pi's native
+	 * reserve below the window (pi compacts by itself there), never below the trigger
+	 */
+	hardLimitTokens: number;
 	percent?: number;
 	configuredTokens?: number;
 	/** True if a fixed token limit had to be clamped down to fit a smaller model window */
@@ -288,6 +326,7 @@ function resolveAutoCompactConfig(
 	const projectSettings = readJsonSettings(path.join(cwd, ".pi", "settings.json"));
 	const globalSettings = readJsonSettings(path.join(getAgentDir(), "settings.json"));
 	const nativeReserve = getNativeReserveTokens(projectSettings, globalSettings, model);
+	const nativeLimit = Math.max(MIN_TOKEN_THRESHOLD, safeWindow - nativeReserve);
 
 	const sources: Array<{ raw: unknown; source: ResolvedAutoCompactConfig["source"] }> = [
 		{ raw: pi.getFlag("autocompact"), source: "flag" },
@@ -330,6 +369,7 @@ function resolveAutoCompactConfig(
 			label: "off",
 			triggerTokens: safeWindow,
 			reserveTokens: 0,
+			hardLimitTokens: nativeLimit,
 			customInstructions: chosenRule.customInstructions,
 		};
 	}
@@ -345,6 +385,7 @@ function resolveAutoCompactConfig(
 			percent: chosenRule.percent,
 			triggerTokens,
 			reserveTokens: Math.max(0, safeWindow - triggerTokens),
+			hardLimitTokens: Math.max(triggerTokens, nativeLimit),
 			customInstructions: chosenRule.customInstructions,
 		};
 	}
@@ -363,6 +404,7 @@ function resolveAutoCompactConfig(
 			clampedToWindow,
 			triggerTokens,
 			reserveTokens: Math.max(0, safeWindow - triggerTokens),
+			hardLimitTokens: Math.max(triggerTokens, nativeLimit),
 			customInstructions: chosenRule.customInstructions,
 		};
 	}
@@ -375,6 +417,7 @@ function resolveAutoCompactConfig(
 		label: `native (预留 ${formatCompactTokens(nativeReserve)})`,
 		triggerTokens,
 		reserveTokens: Math.max(0, safeWindow - triggerTokens),
+		hardLimitTokens: Math.max(triggerTokens, nativeLimit),
 		customInstructions: chosenRule.customInstructions,
 	};
 }
@@ -658,12 +701,10 @@ async function resolveCompactionTarget(
 /**
  * Carry over `readFiles` and `modifiedFiles` from an earlier hook-generated compaction entry.
  * Pi's built-in `prepareCompaction()` skips entries with `fromHook: true`, so we merge them here
- * to keep cumulative file tracking intact across multiple compactions.
+ * to keep cumulative file tracking intact across multiple compactions. They go first: they are
+ * older than anything read since, and `limitReadFiles` keeps the most recent reads.
  */
-function preservePreviousHookFileOps(
-	branchEntries: SessionEntry[],
-	fileOps: { read: Set<string>; written: Set<string>; edited: Set<string> },
-): void {
+function preservePreviousHookFileOps(branchEntries: SessionEntry[], fileOps: FileOps): void {
 	const prevCompaction = getLatestCompactionEntry(branchEntries);
 	if (!prevCompaction?.fromHook || !prevCompaction.details) return;
 	const details = prevCompaction.details as {
@@ -671,15 +712,47 @@ function preservePreviousHookFileOps(
 		modifiedFiles?: unknown;
 	};
 	if (Array.isArray(details.readFiles)) {
-		for (const file of details.readFiles) {
-			if (typeof file === "string") fileOps.read.add(file);
-		}
+		const read = [...details.readFiles.filter((file): file is string => typeof file === "string"), ...fileOps.read];
+		fileOps.read.clear();
+		for (const file of read) fileOps.read.add(file);
 	}
 	if (Array.isArray(details.modifiedFiles)) {
 		for (const file of details.modifiedFiles) {
 			if (typeof file === "string") fileOps.edited.add(file);
 		}
 	}
+}
+
+type FileOps = { read: Set<string>; written: Set<string>; edited: Set<string> };
+
+/** Drop all but the `MAX_LISTED_READ_FILES` most recent files that were only read (in insertion order) */
+function limitReadFiles(fileOps: FileOps): void {
+	const modified = new Set([...fileOps.written, ...fileOps.edited]);
+	const readOnly = [...fileOps.read].filter((file) => !modified.has(file));
+	for (const file of readOnly.slice(0, Math.max(0, readOnly.length - MAX_LISTED_READ_FILES))) {
+		fileOps.read.delete(file);
+	}
+}
+
+const FILE_LIST_BLOCK = /\s*<(read-files|modified-files)>[\s\S]*?<\/\1>/g;
+
+/**
+ * A summary without the `<read-files>` / `<modified-files>` blocks pi appends to it. Pi appends
+ * them again, from the compaction's file operations, to every summary it writes: left in the
+ * previous summary they are copied into the update by the summary model, or reused verbatim
+ * when a split turn leaves no history to summarize, and pile up with every compaction.
+ */
+function stripFileLists(summary: string): string {
+	return summary.replace(FILE_LIST_BLOCK, "").trimEnd();
+}
+
+/** Pi's preparation, cleaned in place the same way as the extension's own (`planBoundaryCompaction`) */
+function sanitizePreparation(preparation: CompactionPreparation, branchEntries: SessionEntry[]): void {
+	if (preparation.previousSummary) {
+		preparation.previousSummary = stripFileLists(preparation.previousSummary);
+	}
+	preservePreviousHookFileOps(branchEntries, preparation.fileOps);
+	limitReadFiles(preparation.fileOps);
 }
 
 function isFastModel(model: Model<Api>): boolean {
@@ -696,6 +769,87 @@ function isFastModel(model: Model<Api>): boolean {
 
 type CompactionPreparation = Parameters<typeof compact>[0];
 type ProjectedMessage = ProjectedSessionEntry["messages"][number];
+
+/** Pi counts an image as 4800 characters */
+const IMAGE_TOKENS = 1_200;
+
+function isWideChar(code: number): boolean {
+	return (
+		(code >= 0x3000 && code <= 0x30ff) || // CJK punctuation, kana
+		(code >= 0x3400 && code <= 0x4dbf) || // CJK extension A
+		(code >= 0x4e00 && code <= 0x9fff) || // CJK unified ideographs
+		(code >= 0xac00 && code <= 0xd7af) || // Hangul syllables
+		(code >= 0xf900 && code <= 0xfaff) || // CJK compatibility ideographs
+		(code >= 0xff00 && code <= 0xffef) // full-width forms
+	);
+}
+
+/**
+ * Pi's chars/4 estimate, except that a CJK character counts as a token of its own: tokenizers
+ * spend about one token per Chinese character, so chars/4 would count Chinese at a quarter.
+ */
+function estimateTextTokens(text: string): number {
+	let wide = 0;
+	for (let i = 0; i < text.length; i++) {
+		if (isWideChar(text.charCodeAt(i))) wide++;
+	}
+	return Math.ceil((text.length - wide) / 4 + wide);
+}
+
+function estimateContentTokens(content: unknown): number {
+	if (typeof content === "string") return estimateTextTokens(content);
+	if (!Array.isArray(content)) return 0;
+	let tokens = 0;
+	for (const block of content as Array<{ type?: string; text?: unknown }>) {
+		if (block?.type === "text" && typeof block.text === "string") tokens += estimateTextTokens(block.text);
+		else if (block?.type === "image") tokens += IMAGE_TOKENS;
+	}
+	return tokens;
+}
+
+/** Pi's `estimateTokens` for each kind of message, with `estimateTextTokens` for the text */
+function estimateMessageTokens(message: ProjectedMessage): number {
+	const m = message as {
+		role: string;
+		content?: unknown;
+		summary?: string;
+		command?: string;
+		output?: string;
+		excludeFromContext?: boolean;
+	};
+	switch (m.role) {
+		case "user":
+		case "custom":
+		case "toolResult":
+			return estimateContentTokens(m.content);
+		case "assistant": {
+			let tokens = 0;
+			for (const block of Array.isArray(m.content) ? m.content : []) {
+				const b = block as { type?: string; text?: string; thinking?: string; name?: string; arguments?: unknown };
+				if (b.type === "text") tokens += estimateTextTokens(b.text ?? "");
+				else if (b.type === "thinking") tokens += estimateTextTokens(b.thinking ?? "");
+				else if (b.type === "toolCall") tokens += estimateTextTokens(`${b.name ?? ""}${JSON.stringify(b.arguments)}`);
+			}
+			return tokens;
+		}
+		case "bashExecution":
+			return m.excludeFromContext ? 0 : estimateTextTokens(`${m.command ?? ""}${m.output ?? ""}`);
+		case "branchSummary":
+		case "compactionSummary":
+			return estimateTextTokens(m.summary ?? "");
+		default:
+			return estimateTokens(message);
+	}
+}
+
+/** Conversation tokens of a projected entry; system messages belong to the prompt, which no cut removes */
+function estimateEntryTokens(entry: ProjectedSessionEntry): number {
+	let tokens = 0;
+	for (const message of entry.messages) {
+		if (message.role !== "system") tokens += estimateMessageTokens(message);
+	}
+	return tokens;
+}
 
 function resolveKeepRecentTokens(
 	pi: ExtensionAPI,
@@ -767,16 +921,21 @@ function findProjectedTurnStartIndex(
 	return -1;
 }
 
+function isCutPointEntry(entry: ProjectedSessionEntry): boolean {
+	return entry.sourceEntry.type !== "compaction" && entry.messages.some(isCutPointMessage);
+}
+
+/** Pi 1.7.0's `findProjectedCutPoint`, on the entries' token estimates (`entryTokens`) */
 function findProjectedCutPoint(
 	entries: ProjectedSessionEntry[],
+	entryTokens: number[],
 	startIndex: number,
 	endIndex: number,
 	keepRecentTokens: number,
 ): { firstKeptEntryIndex: number; turnStartIndex: number; isSplitTurn: boolean } {
 	const cutPoints: number[] = [];
 	for (let i = startIndex; i < endIndex; i++) {
-		const entry = entries[i];
-		if (entry.sourceEntry.type !== "compaction" && entry.messages.some(isCutPointMessage)) {
+		if (isCutPointEntry(entries[i])) {
 			cutPoints.push(i);
 		}
 	}
@@ -788,7 +947,7 @@ function findProjectedCutPoint(
 	let exceededBudget = false;
 	let cutIndex = cutPoints[0];
 	for (let i = endIndex - 1; i >= startIndex; i--) {
-		const messageTokens = entries[i].messages.reduce((sum, message) => sum + estimateTokens(message), 0);
+		const messageTokens = entryTokens[i];
 		if (messageTokens === 0) continue;
 		accumulatedTokens += messageTokens;
 		if (accumulatedTokens >= keepRecentTokens) {
@@ -844,15 +1003,13 @@ function findProjectedCutPoint(
 	};
 }
 
-function addFileOpFromCall(
-	toolName: string | undefined,
-	args: Record<string, unknown> | undefined,
-	fileOps: { read: Set<string>; written: Set<string>; edited: Set<string> },
-): void {
+function addFileOpFromCall(toolName: string | undefined, args: Record<string, unknown> | undefined, fileOps: FileOps): void {
 	const filePath = typeof args?.path === "string" ? args.path : undefined;
 	if (!filePath) return;
 	switch (toolName) {
 		case "read":
+			// Moved to the end: the order is recency, for `limitReadFiles`
+			fileOps.read.delete(filePath);
 			fileOps.read.add(filePath);
 			break;
 		case "write":
@@ -867,13 +1024,8 @@ function addFileOpFromCall(
 function extractFileOpsFromMessages(
 	messages: ProjectedMessage[],
 	prevCompactionEntry?: SessionEntry,
-): { read: Set<string>; written: Set<string>; edited: Set<string> } {
-	const fileOps = {
-		read: new Set<string>(),
-		written: new Set<string>(),
-		edited: new Set<string>(),
-	};
-
+	fileOps: FileOps = { read: new Set<string>(), written: new Set<string>(), edited: new Set<string>() },
+): FileOps {
 	if (prevCompactionEntry?.type === "compaction" && prevCompactionEntry.details) {
 		const details = prevCompactionEntry.details as {
 			readFiles?: unknown;
@@ -917,12 +1069,39 @@ function extractFileOpsFromMessages(
 	return fileOps;
 }
 
-function prepareBoundaryCompaction(
+interface CompactionPlan {
+	preparation: CompactionPreparation;
+	/** What a compaction leaves alone: system prompt, tool definitions and the estimates' error */
+	fixedTokens: number;
+	/** The messages kept verbatim after the cut */
+	keptTokens: number;
+	/**
+	 * The tool results after the cut when no later cut exists: the last step's results, which
+	 * only the next assistant message lets a compaction summarize
+	 */
+	stuckTokens: number;
+	/** The context after this compaction, counted like the current context, with the summary at its estimate */
+	projectedTokens: number;
+}
+
+/**
+ * Prepare a compaction the way pi 1.7.0's `prepareCompaction` does, with a kept tail sized to the
+ * trigger. The tail is pi's `keepRecentTokens`, at most `KEEP_RECENT_ROOM_SHARE` of the room left
+ * under the trigger by what the compaction cannot remove (`fixedTokens`, everything in
+ * `currentTokens` that is not a conversation message) and the summary. While the projected
+ * context stays at or above `POST_COMPACT_TARGET_RATIO` of the trigger, or there is nothing to
+ * cut because the conversation is shorter than the tail, the tail is halved and the cut made again.
+ */
+function planBoundaryCompaction(
 	branchEntries: SessionEntry[],
-	keepRecentTokens: number,
-	tokensBefore: number,
-	reserveTokens: number,
-): { preparation: CompactionPreparation; keptEntries: ProjectedSessionEntry[] } | undefined {
+	options: {
+		currentTokens: number;
+		triggerTokens: number;
+		keepRecentTokens: number;
+		reserveTokens: number;
+		tokensBefore?: number;
+	},
+): CompactionPlan | undefined {
 	if (branchEntries.length === 0 || branchEntries[branchEntries.length - 1].type === "compaction") {
 		return undefined;
 	}
@@ -939,19 +1118,17 @@ function prepareBoundaryCompaction(
 	if (prevCompactionIndex >= 0) {
 		prevCompactionEntry = projectedEntries[prevCompactionIndex].sourceEntry;
 		if (prevCompactionEntry.type === "compaction") {
-			previousSummary = prevCompactionEntry.summary;
+			previousSummary = stripFileLists(prevCompactionEntry.summary);
 		}
 		boundaryStart = prevCompactionIndex + 1;
 	}
 
-	const cutPoint = findProjectedCutPoint(
-		projectedEntries,
-		boundaryStart,
-		projectedEntries.length,
-		keepRecentTokens,
-	);
-	const firstKeptEntry = projectedEntries[cutPoint.firstKeptEntryIndex]?.sourceEntry;
-	if (!firstKeptEntry?.id) return undefined;
+	const entryTokens = projectedEntries.map(estimateEntryTokens);
+	const messageTokens = entryTokens.reduce((sum, tokens) => sum + tokens, 0);
+	const fixedTokens = Math.max(0, options.currentTokens - messageTokens);
+	const summaryTokens = Math.max(SUMMARY_ESTIMATE_TOKENS, previousSummary ? estimateTextTokens(previousSummary) : 0);
+	const room = Math.max(0, options.triggerTokens - fixedTokens - summaryTokens);
+	const targetTokens = options.triggerTokens * POST_COMPACT_TARGET_RATIO;
 
 	const extractMessages = (entries: ProjectedSessionEntry[]): ProjectedMessage[] =>
 		entries.flatMap((entry) =>
@@ -960,53 +1137,79 @@ function prepareBoundaryCompaction(
 				: entry.messages.filter((message) => message.role !== "system"),
 		);
 
-	const historyEnd = cutPoint.isSplitTurn ? cutPoint.turnStartIndex : cutPoint.firstKeptEntryIndex;
-	const messagesToSummarize = extractMessages(projectedEntries.slice(boundaryStart, historyEnd));
-	const turnPrefixMessages = cutPoint.isSplitTurn
-		? extractMessages(projectedEntries.slice(cutPoint.turnStartIndex, cutPoint.firstKeptEntryIndex))
-		: [];
+	const prepareWith = (keepRecentTokens: number): CompactionPlan | undefined => {
+		const cutPoint = findProjectedCutPoint(
+			projectedEntries,
+			entryTokens,
+			boundaryStart,
+			projectedEntries.length,
+			keepRecentTokens,
+		);
+		const firstKeptEntry = projectedEntries[cutPoint.firstKeptEntryIndex]?.sourceEntry;
+		if (!firstKeptEntry?.id) return undefined;
 
-	if (messagesToSummarize.length === 0 && turnPrefixMessages.length === 0) {
-		return undefined;
-	}
+		const historyEnd = cutPoint.isSplitTurn ? cutPoint.turnStartIndex : cutPoint.firstKeptEntryIndex;
+		const messagesToSummarize = extractMessages(projectedEntries.slice(boundaryStart, historyEnd));
+		const turnPrefixMessages = cutPoint.isSplitTurn
+			? extractMessages(projectedEntries.slice(cutPoint.turnStartIndex, cutPoint.firstKeptEntryIndex))
+			: [];
 
-	const fileOps = extractFileOpsFromMessages(messagesToSummarize, prevCompactionEntry);
-	if (cutPoint.isSplitTurn) {
-		const prefixOps = extractFileOpsFromMessages(turnPrefixMessages);
-		for (const f of prefixOps.read) fileOps.read.add(f);
-		for (const f of prefixOps.written) fileOps.written.add(f);
-		for (const f of prefixOps.edited) fileOps.edited.add(f);
-	}
+		if (messagesToSummarize.length === 0 && turnPrefixMessages.length === 0) {
+			return undefined;
+		}
 
-	return {
-		preparation: {
-			firstKeptEntryId: firstKeptEntry.id,
-			messagesToSummarize,
-			turnPrefixMessages,
-			isSplitTurn: cutPoint.isSplitTurn,
-			tokensBefore,
-			previousSummary,
-			fileOps,
-			settings: {
-				enabled: true,
-				reserveTokens,
-				keepRecentTokens,
+		const fileOps = extractFileOpsFromMessages(messagesToSummarize, prevCompactionEntry);
+		if (cutPoint.isSplitTurn) {
+			extractFileOpsFromMessages(turnPrefixMessages, undefined, fileOps);
+		}
+		limitReadFiles(fileOps);
+
+		const keptFrom = cutPoint.firstKeptEntryIndex;
+		let keptTokens = 0;
+		for (let i = keptFrom; i < projectedEntries.length; i++) keptTokens += entryTokens[i];
+		const isLastCut = !projectedEntries.slice(keptFrom + 1).some(isCutPointEntry);
+
+		return {
+			preparation: {
+				firstKeptEntryId: firstKeptEntry.id,
+				messagesToSummarize,
+				turnPrefixMessages,
+				isSplitTurn: cutPoint.isSplitTurn,
+				tokensBefore: options.tokensBefore ?? options.currentTokens,
+				previousSummary,
+				fileOps,
+				settings: {
+					enabled: true,
+					reserveTokens: options.reserveTokens,
+					keepRecentTokens,
+				},
 			},
-		},
-		keptEntries: projectedEntries.slice(cutPoint.firstKeptEntryIndex),
+			fixedTokens,
+			keptTokens,
+			stuckTokens: isLastCut ? keptTokens - entryTokens[keptFrom] : 0,
+			projectedTokens: fixedTokens + summaryTokens + keptTokens,
+		};
 	};
+
+	let keepRecentTokens = Math.min(options.keepRecentTokens, Math.round(room * KEEP_RECENT_ROOM_SHARE));
+	let plan: CompactionPlan | undefined;
+	for (let halvings = 0; ; halvings++) {
+		const candidate = prepareWith(keepRecentTokens);
+		if (candidate) plan = candidate;
+		if ((candidate && candidate.projectedTokens < targetTokens) || halvings >= MAX_KEEP_HALVINGS || keepRecentTokens === 0) {
+			return plan;
+		}
+		keepRecentTokens = Math.floor(keepRecentTokens / 2);
+	}
 }
 
-function estimatePostBoundaryTokens(summary: string, keptEntries: ProjectedSessionEntry[]): number {
-	let tokens = Math.ceil(summary.length / 4);
-	for (const entry of keptEntries) {
-		for (const message of entry.messages) {
-			if (message.role !== "system") {
-				tokens += estimateTokens(message);
-			}
-		}
-	}
-	return tokens;
+/** The context a compaction leaves, once its summary is written; counted like the current context */
+function tokensAfterCompaction(plan: CompactionPlan, summary: string): number {
+	return plan.fixedTokens + estimateTextTokens(summary) + plan.keptTokens;
+}
+
+function recompactGrowthTokens(triggerTokens: number): number {
+	return Math.max(MIN_RECOMPACT_GROWTH_TOKENS, Math.round(triggerTokens * RECOMPACT_GROWTH_RATIO));
 }
 
 function collectPreviousHookBranchFiles(entries: SessionEntry[]): {
@@ -1050,17 +1253,39 @@ export default function compactionModelExtension(pi: ExtensionAPI): void {
 	let isThresholdTriggeredCompact = false;
 	let lastAutoCompactLeafId: string | null = null;
 	let lastAutoCompactPostTokens: number | undefined;
+	/** Mid-turn compactions that failed in a row, and the context size at the last one */
+	let midTurnFailures = 0;
+	let midTurnFailedAtTokens: number | undefined;
 
 	pi.on("session_start", () => {
 		autoCompactingInFlight = false;
 		isThresholdTriggeredCompact = false;
 		lastAutoCompactLeafId = null;
 		lastAutoCompactPostTokens = undefined;
+		midTurnFailures = 0;
+		midTurnFailedAtTokens = undefined;
 	});
 
-	pi.on("session_compact", (_event, ctx) => {
+	pi.on("session_compact", (event, ctx) => {
 		lastAutoCompactLeafId = ctx.sessionManager.getLeafId();
+		midTurnFailures = 0;
+		midTurnFailedAtTokens = undefined;
+		if (!event.fromExtension) {
+			// Pi summarized with its own preparation: the size it left is not known here
+			lastAutoCompactPostTokens = undefined;
+		}
 	});
+
+	/**
+	 * Whether the last compaction left the context less than a growth step ago while this one
+	 * would not free a step either; all three counted like the current context, system prompt
+	 * and tools included.
+	 */
+	const recompactsTooSoon = (currentTokens: number, plan: CompactionPlan, triggerTokens: number): boolean => {
+		if (lastAutoCompactPostTokens === undefined) return false;
+		const step = recompactGrowthTokens(triggerTokens);
+		return currentTokens - lastAutoCompactPostTokens < step && currentTokens - plan.projectedTokens < step;
+	};
 
 	// Trigger adaptive auto-compaction mid-turn at `turn_end` boundaries using
 	// Pi 1.7.0's `CompactionEntryDraft` (without calling `ctx.compact()`, which
@@ -1096,18 +1321,35 @@ export default function compactionModelExtension(pi: ExtensionAPI): void {
 		if (leafId && leafId === lastAutoCompactLeafId) {
 			return;
 		}
-		if (
-			lastAutoCompactPostTokens !== undefined &&
-			currentTokens - lastAutoCompactPostTokens < MIN_RECOMPACT_GROWTH_TOKENS
-		) {
-			return;
+		if (midTurnFailedAtTokens !== undefined) {
+			const backoff = recompactGrowthTokens(ac.triggerTokens) * 2 ** (midTurnFailures - 1);
+			if (currentTokens - midTurnFailedAtTokens < backoff) {
+				return;
+			}
 		}
 
-		const branchEntries = ctx.sessionManager.getBranch();
-		const keepRecentTokens = resolveKeepRecentTokens(pi, ctx.cwd, ctx.model);
-		const prepared = prepareBoundaryCompaction(branchEntries, keepRecentTokens, currentTokens, ac.reserveTokens);
-		if (!prepared) {
+		const plan = planBoundaryCompaction(ctx.sessionManager.getBranch(), {
+			currentTokens,
+			triggerTokens: ac.triggerTokens,
+			keepRecentTokens: resolveKeepRecentTokens(pi, ctx.cwd, ctx.model),
+			reserveTokens: ac.reserveTokens,
+		});
+		if (!plan) {
 			lastAutoCompactPostTokens = currentTokens;
+			return;
+		}
+		if (recompactsTooSoon(currentTokens, plan, ac.triggerTokens)) {
+			return;
+		}
+		// No cut can fall inside the last step's tool results: the next assistant message is the
+		// first one after them. When they are what would keep the context near the trigger, wait
+		// for that message (the next turn_end), unless the context is already at pi's own limit.
+		const targetTokens = ac.triggerTokens * POST_COMPACT_TARGET_RATIO;
+		if (
+			plan.projectedTokens >= targetTokens &&
+			plan.projectedTokens - plan.stuckTokens < targetTokens &&
+			currentTokens < ac.hardLimitTokens
+		) {
 			return;
 		}
 
@@ -1132,7 +1374,7 @@ export default function compactionModelExtension(pi: ExtensionAPI): void {
 			let result: Awaited<ReturnType<typeof compact>>;
 			try {
 				result = await compact(
-					prepared.preparation,
+					plan.preparation,
 					target.model,
 					target.apiKey,
 					target.headers,
@@ -1155,7 +1397,7 @@ export default function compactionModelExtension(pi: ExtensionAPI): void {
 				}
 				const fallbackModel = fallbackAuth.baseUrl ? { ...ctx.model, baseUrl: fallbackAuth.baseUrl } : ctx.model;
 				result = await compact(
-					prepared.preparation,
+					plan.preparation,
 					fallbackModel,
 					fallbackAuth.apiKey,
 					fallbackAuth.headers,
@@ -1167,8 +1409,10 @@ export default function compactionModelExtension(pi: ExtensionAPI): void {
 				);
 			}
 
-			const estimatedAfter = estimatePostBoundaryTokens(result.summary, prepared.keptEntries);
+			const estimatedAfter = tokensAfterCompaction(plan, result.summary);
 			lastAutoCompactPostTokens = estimatedAfter;
+			midTurnFailures = 0;
+			midTurnFailedAtTokens = undefined;
 
 			const draft: CompactionEntryDraft = {
 				type: "compaction",
@@ -1188,9 +1432,13 @@ export default function compactionModelExtension(pi: ExtensionAPI): void {
 
 			return { entries: [...event.entries, draft] };
 		} catch (err) {
-			if (isTui && !ctx.signal?.aborted) {
-				const msg = err instanceof Error ? err.message : String(err);
-				ctx.ui.notify(`⚠️ 轮内自动压缩未完成: ${msg}`, "warning");
+			if (!ctx.signal?.aborted) {
+				midTurnFailures++;
+				midTurnFailedAtTokens = currentTokens;
+				if (isTui) {
+					const msg = err instanceof Error ? err.message : String(err);
+					ctx.ui.notify(`⚠️ 轮内自动压缩未完成: ${msg}`, "warning");
+				}
 			}
 			return;
 		} finally {
@@ -1227,10 +1475,18 @@ export default function compactionModelExtension(pi: ExtensionAPI): void {
 		if (leafId && leafId === lastAutoCompactLeafId) {
 			return;
 		}
-		if (
-			lastAutoCompactPostTokens !== undefined &&
-			currentTokens - lastAutoCompactPostTokens < MIN_RECOMPACT_GROWTH_TOKENS
-		) {
+		// The plan `session_before_compact` makes for this compaction, for the growth gate
+		const plan = planBoundaryCompaction(ctx.sessionManager.getBranch(), {
+			currentTokens,
+			triggerTokens: ac.triggerTokens,
+			keepRecentTokens: resolveKeepRecentTokens(pi, ctx.cwd, ctx.model),
+			reserveTokens: ac.reserveTokens,
+		});
+		if (!plan) {
+			lastAutoCompactPostTokens = currentTokens;
+			return;
+		}
+		if (recompactsTooSoon(currentTokens, plan, ac.triggerTokens)) {
 			return;
 		}
 
@@ -1244,7 +1500,6 @@ export default function compactionModelExtension(pi: ExtensionAPI): void {
 				autoCompactingInFlight = false;
 				isThresholdTriggeredCompact = false;
 				lastAutoCompactLeafId = ctx.sessionManager.getLeafId();
-				lastAutoCompactPostTokens = ctx.getContextUsage()?.tokens ?? undefined;
 			},
 			onError: (err) => {
 				autoCompactingInFlight = false;
@@ -1276,17 +1531,26 @@ export default function compactionModelExtension(pi: ExtensionAPI): void {
 		}
 
 		const effectiveCustomInstructions = event.customInstructions ?? ac.customInstructions;
+		const { branchEntries, signal } = event;
+		// Pi's own preparation is what pi summarizes if this handler leaves it the work
+		sanitizePreparation(event.preparation, branchEntries);
 
 		const target = await resolveCompactionTarget(pi, ctx);
 		if (!target) return;
 
-		const { preparation, branchEntries, signal } = event;
-
-		preservePreviousHookFileOps(branchEntries, preparation.fileOps);
+		// The cut a mid-turn compaction would make, its kept tail sized to the trigger (to pi's
+		// limit when automatic compaction is off); pi's preparation if that finds nothing to cut
+		const plan = planBoundaryCompaction(branchEntries, {
+			currentTokens: Math.max(event.preparation.tokensBefore, ctx.getContextUsage()?.tokens ?? 0),
+			triggerTokens: Math.min(ac.triggerTokens, ac.hardLimitTokens),
+			keepRecentTokens: event.preparation.settings.keepRecentTokens,
+			reserveTokens: event.preparation.settings.reserveTokens,
+			tokensBefore: event.preparation.tokensBefore,
+		});
 
 		try {
 			const result = await compact(
-				preparation,
+				plan?.preparation ?? event.preparation,
 				target.model,
 				target.apiKey,
 				target.headers,
@@ -1296,6 +1560,7 @@ export default function compactionModelExtension(pi: ExtensionAPI): void {
 				undefined,
 				target.env,
 			);
+			lastAutoCompactPostTokens = plan ? tokensAfterCompaction(plan, result.summary) : undefined;
 
 			return {
 				compaction: {
@@ -1367,10 +1632,7 @@ export default function compactionModelExtension(pi: ExtensionAPI): void {
 
 			let mergedSummary = result.summary;
 			if (prevHookFiles.readFiles.size > 0 || prevHookFiles.modifiedFiles.size > 0) {
-				const stripped = mergedSummary
-					.replace(/\n*<read-files>[\s\S]*?<\/read-files>/g, "")
-					.replace(/\n*<modified-files>[\s\S]*?<\/modified-files>/g, "")
-					.trimEnd();
+				const stripped = stripFileLists(mergedSummary);
 				const fileSections: string[] = [];
 				if (readFiles.length > 0) {
 					fileSections.push(`<read-files>\n${readFiles.join("\n")}\n</read-files>`);
@@ -1723,6 +1985,8 @@ export default function compactionModelExtension(pi: ExtensionAPI): void {
 		// Reset anti-loop guard so a newly lowered threshold can trigger on next turn
 		lastAutoCompactLeafId = null;
 		lastAutoCompactPostTokens = undefined;
+		midTurnFailures = 0;
+		midTurnFailedAtTokens = undefined;
 
 		const usage = ctx.getContextUsage();
 		const contextWindow = usage?.contextWindow ?? ctx.model?.contextWindow ?? 200_000;
