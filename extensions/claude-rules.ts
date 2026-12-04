@@ -55,7 +55,7 @@ export default function claudeRulesExtension(pi: ExtensionAPI) {
 		rulesDir = path.join(ctx.cwd, ".claude", "rules");
 		ruleFiles = findMarkdownFiles(rulesDir);
 
-		if (ruleFiles.length > 0) {
+		if (ruleFiles.length > 0 && ctx.hasUI) {
 			ctx.ui.notify(`Found ${ruleFiles.length} rule(s) in .claude/rules/`, "info");
 		}
 	});

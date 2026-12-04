@@ -2387,7 +2387,7 @@ export default function sessionRecallExtension(pi: ExtensionAPI): void {
 				latestUserPrompt: latestPrompt,
 				signal: ctx.signal,
 			});
-			if (mcRes.triggered) {
+			if (mcRes.triggered && ctx.hasUI) {
 				const keptBadge =
 					mcRes.keptCount > 0 ? `，保留 ${mcRes.keptCount} 个活跃窗口` : "";
 				ctx.ui.notify(

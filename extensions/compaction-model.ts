@@ -13,10 +13,13 @@
  *    - Percentage-first context threshold (e.g. `80%`) that scales automatically
  *      with any model's `contextWindow` (200K -> 160K, 1M -> 800K), never capping
  *      stronger/larger-window models with stale fixed token limits.
- *    - Triggers cleanly at task boundaries (`agent_settled`) so mid-task multi-step
- *      tool chains are never aborted or split mid-reasoning, while intercepting
- *      `session_before_compact` so `/autocompact off` and high thresholds (e.g. `95%`)
- *      take effect immediately without reload or early native-reserve clamping.
+ *    - Fixed token thresholds (e.g. `200k`) are automatically capped at
+ *      `min(configuredTokens, 0.8 * contextWindow)` so smaller-window models
+ *      still compact safely without relying on external `reserveTokens` overrides.
+ *    - Triggers mid-turn at `turn_end` boundaries via `CompactionEntryDraft`
+ *      (without aborting multi-step tool loops) with `agent_settled` fallback,
+ *      while intercepting `session_before_compact` so `/autocompact off` and
+ *      high thresholds take effect immediately.
  *    - Zero LLM tool schema / system-prompt overhead.
  *
  * 3. Unified lightweight model (`/fast-model`) for context compaction and branch
@@ -47,14 +50,19 @@ import * as path from "node:path";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import {
+	buildSessionProjection,
 	compact,
+	type CompactionEntryDraft,
 	DEFAULT_COMPACTION_SETTINGS,
+	estimateTokens,
 	type ExtensionAPI,
 	type ExtensionContext,
 	generateBranchSummary,
 	getAgentDir,
 	getLatestCompactionEntry,
+	type ProjectedSessionEntry,
 	type SessionEntry,
+	sessionEntryToContextMessages,
 	withFileMutationQueue,
 } from "@earendil-works/pi-coding-agent";
 
@@ -120,6 +128,8 @@ interface RawSettingsFile {
 const MIN_PERCENT_THRESHOLD = 15;
 const MAX_PERCENT_THRESHOLD = 97;
 const MIN_TOKEN_THRESHOLD = 8_000;
+/** Fixed token thresholds (e.g. "200k") are capped at 80% of the model's context window */
+const MAX_FIXED_TOKEN_WINDOW_RATIO = 0.8;
 /** Minimum output/prompt headroom reserved so the summarization call itself does not overflow */
 const MIN_SUMMARY_HEADROOM_TOKENS = 8_192;
 /** Minimum new token growth required after an auto-compaction before triggering again */
@@ -340,8 +350,10 @@ function resolveAutoCompactConfig(
 	}
 
 	if (chosenRule.mode === "tokens") {
-		const clampedToWindow = chosenRule.tokens > maxSafeTrigger;
-		const triggerTokens = Math.max(MIN_TOKEN_THRESHOLD, Math.min(chosenRule.tokens, maxSafeTrigger));
+		const ratioCap = Math.round(safeWindow * MAX_FIXED_TOKEN_WINDOW_RATIO);
+		const effectiveCap = Math.max(MIN_TOKEN_THRESHOLD, Math.min(ratioCap, maxSafeTrigger));
+		const clampedToWindow = chosenRule.tokens > effectiveCap;
+		const triggerTokens = Math.max(MIN_TOKEN_THRESHOLD, Math.min(chosenRule.tokens, effectiveCap));
 		return {
 			enabled: true,
 			mode: "tokens",
@@ -430,14 +442,14 @@ async function updateJsonSettings(
 }
 
 function resolveConfig(pi: ExtensionAPI, cwd: string): CompactionModelConfig {
-	const flagModel = pi.getFlag("fast-model") ?? pi.getFlag("compact-model");
+	const flagModel = pi.getFlag("compact-model") ?? pi.getFlag("fast-model");
 	const flagCandidates = parseModelCandidates(flagModel);
 
 	const envCandidates = parseModelCandidates(
-		process.env.PI_FAST_MODEL ?? process.env.PI_COMPACTION_MODEL,
+		process.env.PI_COMPACTION_MODEL ?? process.env.PI_FAST_MODEL,
 	);
 	const envThinking = parseThinkingLevel(
-		process.env.PI_FAST_THINKING ?? process.env.PI_COMPACTION_THINKING,
+		process.env.PI_COMPACTION_THINKING ?? process.env.PI_FAST_THINKING,
 	);
 
 	const projectSettingsPath = path.join(cwd, ".pi", "settings.json");
@@ -447,29 +459,29 @@ function resolveConfig(pi: ExtensionAPI, cwd: string): CompactionModelConfig {
 	const globalSettings = readJsonSettings(globalSettingsPath);
 
 	const projectCandidates = parseModelCandidates(
-		projectSettings?.fast?.model ??
-			projectSettings?.fastModel ??
-			projectSettings?.compaction?.model ??
-			projectSettings?.compactionModel,
+		projectSettings?.compaction?.model ??
+			projectSettings?.compactionModel ??
+			projectSettings?.fast?.model ??
+			projectSettings?.fastModel,
 	);
 	const globalCandidates = parseModelCandidates(
-		globalSettings?.fast?.model ??
-			globalSettings?.fastModel ??
-			globalSettings?.compaction?.model ??
-			globalSettings?.compactionModel,
+		globalSettings?.compaction?.model ??
+			globalSettings?.compactionModel ??
+			globalSettings?.fast?.model ??
+			globalSettings?.fastModel,
 	);
 
 	const projectThinking = parseThinkingLevel(
-		projectSettings?.fast?.thinkingLevel ??
-			projectSettings?.fastThinkingLevel ??
-			projectSettings?.compaction?.thinkingLevel ??
-			projectSettings?.compactionThinkingLevel,
+		projectSettings?.compaction?.thinkingLevel ??
+			projectSettings?.compactionThinkingLevel ??
+			projectSettings?.fast?.thinkingLevel ??
+			projectSettings?.fastThinkingLevel,
 	);
 	const globalThinking = parseThinkingLevel(
-		globalSettings?.fast?.thinkingLevel ??
-			globalSettings?.fastThinkingLevel ??
-			globalSettings?.compaction?.thinkingLevel ??
-			globalSettings?.compactionThinkingLevel,
+		globalSettings?.compaction?.thinkingLevel ??
+			globalSettings?.compactionThinkingLevel ??
+			globalSettings?.fast?.thinkingLevel ??
+			globalSettings?.fastThinkingLevel,
 	);
 
 	const thinkingLevel = envThinking ?? projectThinking ?? globalThinking;
@@ -634,7 +646,7 @@ async function resolveCompactionTarget(
 		};
 	}
 
-	if (errors.length > 0) {
+	if (errors.length > 0 && ctx.hasUI) {
 		ctx.ui.notify(
 			`压缩模型不可用 (${errors.join("；")})，已回退到当前对话模型`,
 			"warning",
@@ -680,6 +692,321 @@ function isFastModel(model: Model<Api>): boolean {
 		id.includes("lite") ||
 		id.includes("fast")
 	);
+}
+
+type CompactionPreparation = Parameters<typeof compact>[0];
+type ProjectedMessage = ProjectedSessionEntry["messages"][number];
+
+function resolveKeepRecentTokens(
+	pi: ExtensionAPI,
+	cwd: string,
+	model?: { provider: string; id: string },
+): number {
+	const modelKey = model ? `${model.provider}/${model.id}` : undefined;
+	const runtimeSettings = typeof pi.getSettings === "function" ? pi.getSettings() : undefined;
+	const projectSettings = readJsonSettings(path.join(cwd, ".pi", "settings.json"));
+	const globalSettings = readJsonSettings(path.join(getAgentDir(), "settings.json"));
+	const candidates = [
+		modelKey ? runtimeSettings?.compaction?.modelOverrides?.[modelKey]?.keepRecentTokens : undefined,
+		runtimeSettings?.compaction?.keepRecentTokens,
+		modelKey ? projectSettings?.compaction?.modelOverrides?.[modelKey]?.keepRecentTokens : undefined,
+		projectSettings?.compaction?.keepRecentTokens,
+		modelKey ? globalSettings?.compaction?.modelOverrides?.[modelKey]?.keepRecentTokens : undefined,
+		globalSettings?.compaction?.keepRecentTokens,
+	];
+	for (const val of candidates) {
+		if (typeof val === "number" && Number.isFinite(val) && val >= 0) {
+			return Math.round(val);
+		}
+	}
+	return DEFAULT_COMPACTION_SETTINGS.keepRecentTokens;
+}
+
+function isCutPointMessage(message: ProjectedMessage): boolean {
+	switch (message.role) {
+		case "user":
+		case "assistant":
+		case "bashExecution":
+		case "custom":
+		case "branchSummary":
+		case "compactionSummary":
+			return true;
+		default:
+			return false;
+	}
+}
+
+function isTurnStartMessage(message: ProjectedMessage): boolean {
+	switch (message.role) {
+		case "user":
+		case "bashExecution":
+		case "custom":
+		case "branchSummary":
+		case "compactionSummary":
+			return true;
+		default:
+			return false;
+	}
+}
+
+function isProjectedTurnStart(entry: ProjectedSessionEntry): boolean {
+	if (entry.sourceEntry.type === "compaction") return false;
+	return entry.messages.some(isTurnStartMessage);
+}
+
+function findProjectedTurnStartIndex(
+	entries: ProjectedSessionEntry[],
+	entryIndex: number,
+	startIndex: number,
+): number {
+	for (let i = entryIndex; i >= startIndex; i--) {
+		if (isProjectedTurnStart(entries[i])) {
+			return i;
+		}
+	}
+	return -1;
+}
+
+function findProjectedCutPoint(
+	entries: ProjectedSessionEntry[],
+	startIndex: number,
+	endIndex: number,
+	keepRecentTokens: number,
+): { firstKeptEntryIndex: number; turnStartIndex: number; isSplitTurn: boolean } {
+	const cutPoints: number[] = [];
+	for (let i = startIndex; i < endIndex; i++) {
+		const entry = entries[i];
+		if (entry.sourceEntry.type !== "compaction" && entry.messages.some(isCutPointMessage)) {
+			cutPoints.push(i);
+		}
+	}
+	if (cutPoints.length === 0) {
+		return { firstKeptEntryIndex: startIndex, turnStartIndex: -1, isSplitTurn: false };
+	}
+
+	let accumulatedTokens = 0;
+	let exceededBudget = false;
+	let cutIndex = cutPoints[0];
+	for (let i = endIndex - 1; i >= startIndex; i--) {
+		const messageTokens = entries[i].messages.reduce((sum, message) => sum + estimateTokens(message), 0);
+		if (messageTokens === 0) continue;
+		accumulatedTokens += messageTokens;
+		if (accumulatedTokens >= keepRecentTokens) {
+			exceededBudget = true;
+			cutIndex = cutPoints.find((candidate) => candidate >= i) ?? cutPoints[cutPoints.length - 1];
+			break;
+		}
+	}
+
+	// Keep recovery-omission suffix logic aligned with Pi 1.7.0 compaction.js
+	const suffix = entries.slice(cutIndex + 1, endIndex);
+	const isIntrinsicallyVisible = (entry: ProjectedSessionEntry) =>
+		entry.sourceEntry.type !== "context_edit" && sessionEntryToContextMessages(entry.sourceEntry).length > 0;
+	const isOmitted = (entry: ProjectedSessionEntry) =>
+		isIntrinsicallyVisible(entry) && entry.messages.length === 0;
+	const omittedSuffixIds = new Set(suffix.filter(isOmitted).map((entry) => entry.sourceEntry.id));
+	const hasExternalReplacement = suffix.some((entry) => {
+		if (entry.sourceEntry.type !== "context_edit") return false;
+		const ce = entry.sourceEntry as { replacement?: unknown; targetId?: string };
+		return ce.replacement !== null && typeof ce.targetId === "string" && !omittedSuffixIds.has(ce.targetId);
+	});
+	const isRecoveryOmissionSuffix =
+		exceededBudget &&
+		!hasExternalReplacement &&
+		suffix.some(
+			(entry) =>
+				entry.sourceEntry.type === "message" &&
+				(entry.sourceEntry as { message?: { role?: string } }).message?.role === "assistant" &&
+				isOmitted(entry),
+		) &&
+		suffix.every(
+			(entry) =>
+				entry.sourceEntry.type !== "compaction" && (!isIntrinsicallyVisible(entry) || isOmitted(entry)),
+		);
+	if (isRecoveryOmissionSuffix) {
+		cutIndex++;
+	}
+
+	while (cutIndex > startIndex) {
+		const previous = entries[cutIndex - 1];
+		if (previous.sourceEntry.type === "compaction" || previous.messages.length > 0) {
+			break;
+		}
+		cutIndex--;
+	}
+
+	const startsTurn = isProjectedTurnStart(entries[cutIndex]);
+	const turnStartIndex = startsTurn ? -1 : findProjectedTurnStartIndex(entries, cutIndex, startIndex);
+	return {
+		firstKeptEntryIndex: cutIndex,
+		turnStartIndex,
+		isSplitTurn: !startsTurn && turnStartIndex !== -1,
+	};
+}
+
+function addFileOpFromCall(
+	toolName: string | undefined,
+	args: Record<string, unknown> | undefined,
+	fileOps: { read: Set<string>; written: Set<string>; edited: Set<string> },
+): void {
+	const filePath = typeof args?.path === "string" ? args.path : undefined;
+	if (!filePath) return;
+	switch (toolName) {
+		case "read":
+			fileOps.read.add(filePath);
+			break;
+		case "write":
+			fileOps.written.add(filePath);
+			break;
+		case "edit":
+			fileOps.edited.add(filePath);
+			break;
+	}
+}
+
+function extractFileOpsFromMessages(
+	messages: ProjectedMessage[],
+	prevCompactionEntry?: SessionEntry,
+): { read: Set<string>; written: Set<string>; edited: Set<string> } {
+	const fileOps = {
+		read: new Set<string>(),
+		written: new Set<string>(),
+		edited: new Set<string>(),
+	};
+
+	if (prevCompactionEntry?.type === "compaction" && prevCompactionEntry.details) {
+		const details = prevCompactionEntry.details as {
+			readFiles?: unknown;
+			modifiedFiles?: unknown;
+		};
+		if (Array.isArray(details.readFiles)) {
+			for (const file of details.readFiles) {
+				if (typeof file === "string") fileOps.read.add(file);
+			}
+		}
+		if (Array.isArray(details.modifiedFiles)) {
+			for (const file of details.modifiedFiles) {
+				if (typeof file === "string") fileOps.edited.add(file);
+			}
+		}
+	}
+
+	for (const msg of messages) {
+		if (msg.role === "toolResult") {
+			const nestedCalls = (
+				msg as { nestedCalls?: { calls?: Array<{ name?: string; arguments?: Record<string, unknown> }> } }
+			).nestedCalls?.calls;
+			if (Array.isArray(nestedCalls)) {
+				for (const call of nestedCalls) {
+					addFileOpFromCall(call.name, call.arguments, fileOps);
+				}
+			}
+			continue;
+		}
+		if (msg.role === "assistant" && "content" in msg && Array.isArray(msg.content)) {
+			for (const block of msg.content) {
+				if (typeof block !== "object" || block === null) continue;
+				const b = block as { type?: string; name?: string; arguments?: Record<string, unknown> };
+				if (b.type === "toolCall") {
+					addFileOpFromCall(b.name, b.arguments, fileOps);
+				}
+			}
+		}
+	}
+
+	return fileOps;
+}
+
+function prepareBoundaryCompaction(
+	branchEntries: SessionEntry[],
+	keepRecentTokens: number,
+	tokensBefore: number,
+	reserveTokens: number,
+): { preparation: CompactionPreparation; keptEntries: ProjectedSessionEntry[] } | undefined {
+	if (branchEntries.length === 0 || branchEntries[branchEntries.length - 1].type === "compaction") {
+		return undefined;
+	}
+
+	const leafId = branchEntries[branchEntries.length - 1].id;
+	const projection = buildSessionProjection(branchEntries, leafId);
+	const projectedEntries = projection.entries;
+	const prevCompactionIndex = projectedEntries.findIndex(
+		(entry) => entry.sourceEntry.type === "compaction" && entry.messages.length > 0,
+	);
+	let previousSummary: string | undefined;
+	let boundaryStart = 0;
+	let prevCompactionEntry: SessionEntry | undefined;
+	if (prevCompactionIndex >= 0) {
+		prevCompactionEntry = projectedEntries[prevCompactionIndex].sourceEntry;
+		if (prevCompactionEntry.type === "compaction") {
+			previousSummary = prevCompactionEntry.summary;
+		}
+		boundaryStart = prevCompactionIndex + 1;
+	}
+
+	const cutPoint = findProjectedCutPoint(
+		projectedEntries,
+		boundaryStart,
+		projectedEntries.length,
+		keepRecentTokens,
+	);
+	const firstKeptEntry = projectedEntries[cutPoint.firstKeptEntryIndex]?.sourceEntry;
+	if (!firstKeptEntry?.id) return undefined;
+
+	const extractMessages = (entries: ProjectedSessionEntry[]): ProjectedMessage[] =>
+		entries.flatMap((entry) =>
+			entry.sourceEntry.type === "compaction"
+				? []
+				: entry.messages.filter((message) => message.role !== "system"),
+		);
+
+	const historyEnd = cutPoint.isSplitTurn ? cutPoint.turnStartIndex : cutPoint.firstKeptEntryIndex;
+	const messagesToSummarize = extractMessages(projectedEntries.slice(boundaryStart, historyEnd));
+	const turnPrefixMessages = cutPoint.isSplitTurn
+		? extractMessages(projectedEntries.slice(cutPoint.turnStartIndex, cutPoint.firstKeptEntryIndex))
+		: [];
+
+	if (messagesToSummarize.length === 0 && turnPrefixMessages.length === 0) {
+		return undefined;
+	}
+
+	const fileOps = extractFileOpsFromMessages(messagesToSummarize, prevCompactionEntry);
+	if (cutPoint.isSplitTurn) {
+		const prefixOps = extractFileOpsFromMessages(turnPrefixMessages);
+		for (const f of prefixOps.read) fileOps.read.add(f);
+		for (const f of prefixOps.written) fileOps.written.add(f);
+		for (const f of prefixOps.edited) fileOps.edited.add(f);
+	}
+
+	return {
+		preparation: {
+			firstKeptEntryId: firstKeptEntry.id,
+			messagesToSummarize,
+			turnPrefixMessages,
+			isSplitTurn: cutPoint.isSplitTurn,
+			tokensBefore,
+			previousSummary,
+			fileOps,
+			settings: {
+				enabled: true,
+				reserveTokens,
+				keepRecentTokens,
+			},
+		},
+		keptEntries: projectedEntries.slice(cutPoint.firstKeptEntryIndex),
+	};
+}
+
+function estimatePostBoundaryTokens(summary: string, keptEntries: ProjectedSessionEntry[]): number {
+	let tokens = Math.ceil(summary.length / 4);
+	for (const entry of keptEntries) {
+		for (const message of entry.messages) {
+			if (message.role !== "system") {
+				tokens += estimateTokens(message);
+			}
+		}
+	}
+	return tokens;
 }
 
 function collectPreviousHookBranchFiles(entries: SessionEntry[]): {
@@ -735,10 +1062,149 @@ export default function compactionModelExtension(pi: ExtensionAPI): void {
 		lastAutoCompactLeafId = ctx.sessionManager.getLeafId();
 	});
 
-	// Trigger adaptive auto-compaction cleanly at task boundaries (`agent_settled`),
-	// never aborting or splitting an active multi-step tool loop mid-task.
+	// Trigger adaptive auto-compaction mid-turn at `turn_end` boundaries using
+	// Pi 1.7.0's `CompactionEntryDraft` (without calling `ctx.compact()`, which
+	// aborts the active tool loop). Completely self-contained: does not rely on
+	// external `settings.json` `compaction.modelOverrides`.
+	pi.on("turn_end", async (event, ctx) => {
+		if (event.outcome !== "completed" || ctx.signal?.aborted || autoCompactingInFlight) {
+			return;
+		}
+		if (event.entries.some((entry) => entry.type === "compaction")) {
+			return;
+		}
+		if (ctx.sessionManager.getLeafEntry()?.type === "compaction") {
+			return;
+		}
+
+		const usage = ctx.getContextUsage();
+		const currentTokens = usage?.tokens ?? null;
+		const contextWindow = usage?.contextWindow ?? ctx.model?.contextWindow ?? 0;
+		if (currentTokens === null || contextWindow <= 0) {
+			return;
+		}
+
+		const ac = resolveAutoCompactConfig(pi, ctx.cwd, contextWindow, ctx.model);
+		if (!ac.enabled || ac.mode === "native") {
+			return;
+		}
+		if (currentTokens < ac.triggerTokens) {
+			return;
+		}
+
+		const leafId = ctx.sessionManager.getLeafId();
+		if (leafId && leafId === lastAutoCompactLeafId) {
+			return;
+		}
+		if (
+			lastAutoCompactPostTokens !== undefined &&
+			currentTokens - lastAutoCompactPostTokens < MIN_RECOMPACT_GROWTH_TOKENS
+		) {
+			return;
+		}
+
+		const branchEntries = ctx.sessionManager.getBranch();
+		const keepRecentTokens = resolveKeepRecentTokens(pi, ctx.cwd, ctx.model);
+		const prepared = prepareBoundaryCompaction(branchEntries, keepRecentTokens, currentTokens, ac.reserveTokens);
+		if (!prepared) {
+			lastAutoCompactPostTokens = currentTokens;
+			return;
+		}
+
+		const target = await resolveCompactionTarget(pi, ctx);
+		if (!target) {
+			return;
+		}
+
+		const instructions = mergeCompactionInstructions(ac.customInstructions);
+		const isTui = ctx.hasUI && ctx.mode === "tui";
+		if (isTui) {
+			const pctStr = ((currentTokens / contextWindow) * 100).toFixed(1);
+			ctx.ui.notify(
+				`📦 上下文已达 ${pctStr}% (${formatCompactTokens(currentTokens)}/${formatCompactTokens(contextWindow)}，阈值 ${ac.label})，正在轮内自动压缩...`,
+				"info",
+			);
+		}
+
+		autoCompactingInFlight = true;
+		lastAutoCompactLeafId = leafId;
+		try {
+			let result: Awaited<ReturnType<typeof compact>>;
+			try {
+				result = await compact(
+					prepared.preparation,
+					target.model,
+					target.apiKey,
+					target.headers,
+					instructions,
+					ctx.signal,
+					target.thinkingLevel,
+					undefined,
+					target.env,
+				);
+			} catch (err) {
+				if (ctx.signal?.aborted) {
+					return;
+				}
+				if (!target.usesCustomTarget || !ctx.model) {
+					throw err;
+				}
+				const fallbackAuth = await ctx.modelRegistry.getApiKeyAndHeaders(ctx.model);
+				if (!fallbackAuth.ok) {
+					throw err;
+				}
+				const fallbackModel = fallbackAuth.baseUrl ? { ...ctx.model, baseUrl: fallbackAuth.baseUrl } : ctx.model;
+				result = await compact(
+					prepared.preparation,
+					fallbackModel,
+					fallbackAuth.apiKey,
+					fallbackAuth.headers,
+					instructions,
+					ctx.signal,
+					pi.getThinkingLevel(),
+					undefined,
+					fallbackAuth.env,
+				);
+			}
+
+			const estimatedAfter = estimatePostBoundaryTokens(result.summary, prepared.keptEntries);
+			lastAutoCompactPostTokens = estimatedAfter;
+
+			const draft: CompactionEntryDraft = {
+				type: "compaction",
+				summary: result.summary,
+				firstKeptEntryId: result.firstKeptEntryId,
+				details: result.details,
+				usage: result.usage,
+			};
+
+			if (isTui) {
+				const afterPct = ((estimatedAfter / contextWindow) * 100).toFixed(1);
+				ctx.ui.notify(
+					`✅ 轮内自动压缩完成：${formatCompactTokens(currentTokens)} → ~${formatCompactTokens(estimatedAfter)} (${afterPct}%)`,
+					"info",
+				);
+			}
+
+			return { entries: [...event.entries, draft] };
+		} catch (err) {
+			if (isTui && !ctx.signal?.aborted) {
+				const msg = err instanceof Error ? err.message : String(err);
+				ctx.ui.notify(`⚠️ 轮内自动压缩未完成: ${msg}`, "warning");
+			}
+			return;
+		} finally {
+			autoCompactingInFlight = false;
+		}
+	});
+
+	// Fallback at task boundaries (`agent_settled`) in case the final turn didn't
+	// trigger `turn_end` compaction or was deferred until pending messages drained.
 	pi.on("agent_settled", (event, ctx) => {
 		if (event.aborted || autoCompactingInFlight || ctx.hasPendingMessages()) {
+			return;
+		}
+		if (ctx.sessionManager.getLeafEntry()?.type === "compaction") {
 			return;
 		}
 
@@ -772,40 +1238,19 @@ export default function compactionModelExtension(pi: ExtensionAPI): void {
 		isThresholdTriggeredCompact = true;
 		lastAutoCompactLeafId = leafId;
 
-		const pctStr = ((currentTokens / contextWindow) * 100).toFixed(1);
-		if (ctx.hasUI) {
-			ctx.ui.notify(
-				`📦 上下文已达 ${pctStr}% (${formatCompactTokens(currentTokens)}/${formatCompactTokens(contextWindow)}，阈值 ${ac.label})，正在自动压缩...`,
-				"info",
-			);
-		}
-
 		ctx.compact({
 			customInstructions: ac.customInstructions,
 			onComplete: () => {
 				autoCompactingInFlight = false;
 				isThresholdTriggeredCompact = false;
 				lastAutoCompactLeafId = ctx.sessionManager.getLeafId();
-				const afterUsage = ctx.getContextUsage();
-				lastAutoCompactPostTokens = afterUsage?.tokens ?? undefined;
-				if (ctx.hasUI) {
-					const afterStr =
-						afterUsage?.tokens !== null && afterUsage?.tokens !== undefined
-							? ` → ${formatCompactTokens(afterUsage.tokens)} (${(afterUsage.percent ?? 0).toFixed(1)}%)`
-							: "";
-					ctx.ui.notify(`✅ 自动压缩完成：${formatCompactTokens(currentTokens)}${afterStr}`, "info");
-				}
+				lastAutoCompactPostTokens = ctx.getContextUsage()?.tokens ?? undefined;
 			},
 			onError: (err) => {
 				autoCompactingInFlight = false;
 				isThresholdTriggeredCompact = false;
-				const msg = err.message || String(err);
-				if (/nothing to compact|already compacted|too few|no messages/i.test(msg)) {
+				if (/nothing to compact|already compacted|too few|no messages/i.test(err.message || String(err))) {
 					lastAutoCompactPostTokens = currentTokens;
-					return;
-				}
-				if (ctx.hasUI) {
-					ctx.ui.notify(`⚠️ 自动压缩未完成: ${msg}`, "warning");
 				}
 			},
 		});
@@ -824,7 +1269,7 @@ export default function compactionModelExtension(pi: ExtensionAPI): void {
 			}
 			if (
 				(ac.mode === "percent" || ac.mode === "tokens") &&
-				event.preparation.tokensBefore < ac.triggerTokens
+				Math.max(event.preparation.tokensBefore, ctx.getContextUsage()?.tokens ?? 0) < ac.triggerTokens
 			) {
 				return { cancel: true };
 			}
@@ -838,15 +1283,6 @@ export default function compactionModelExtension(pi: ExtensionAPI): void {
 		const { preparation, branchEntries, signal } = event;
 
 		preservePreviousHookFileOps(branchEntries, preparation.fileOps);
-
-		const modelLabel = `${target.model.provider}/${target.model.id}`;
-		if (target.usesCustomTarget && !isThresholdTriggeredCompact) {
-			const thinkingBadge = target.thinkingLevel !== "off" ? `:${target.thinkingLevel}` : "";
-			ctx.ui.notify(
-				`⚡ 正在使用 ${modelLabel}${thinkingBadge} 压缩上下文 (${preparation.tokensBefore.toLocaleString()} tokens)...`,
-				"info",
-			);
-		}
 
 		try {
 			const result = await compact(
@@ -870,16 +1306,9 @@ export default function compactionModelExtension(pi: ExtensionAPI): void {
 					details: result.details,
 				},
 			};
-		} catch (error) {
+		} catch {
 			if (signal.aborted) {
 				return { cancel: true };
-			}
-			if (target.usesCustomTarget) {
-				const message = error instanceof Error ? error.message : String(error);
-				ctx.ui.notify(
-					`使用 ${modelLabel} 压缩失败 (${message})，正在回退到默认模型重试...`,
-					"warning",
-				);
 			}
 			return;
 		}
@@ -896,7 +1325,7 @@ export default function compactionModelExtension(pi: ExtensionAPI): void {
 		if (!target) return;
 
 		const modelLabel = `${target.model.provider}/${target.model.id}`;
-		if (target.usesCustomTarget) {
+		if (target.usesCustomTarget && ctx.hasUI) {
 			ctx.ui.notify(`⚡ 正在使用 ${modelLabel} 生成分支摘要...`, "info");
 		}
 
@@ -966,7 +1395,7 @@ export default function compactionModelExtension(pi: ExtensionAPI): void {
 			if (signal.aborted) {
 				return { cancel: true };
 			}
-			if (target.usesCustomTarget) {
+			if (target.usesCustomTarget && ctx.hasUI) {
 				const message = error instanceof Error ? error.message : String(error);
 				ctx.ui.notify(`分支摘要使用 ${modelLabel} 失败 (${message})，回退到默认模型`, "warning");
 			}
@@ -997,11 +1426,9 @@ export default function compactionModelExtension(pi: ExtensionAPI): void {
 			thinkingLevel?: ThinkingLevel,
 		) => {
 			data.fastModel = modelValue;
-			// Clean legacy duplicate keys so settings.json stays tidy
+			// Clean legacy duplicate keys so settings.json stays tidy, without clobbering dedicated compaction settings
 			delete data.fast;
-			delete data.compactionModel;
-			if (data.compaction && typeof data.compaction === "object") {
-				delete data.compaction.model;
+			if (!data.compactionModel && !data.compaction?.model && data.compaction && typeof data.compaction === "object") {
 				if (thinkingLevel) {
 					data.compaction.thinkingLevel = thinkingLevel;
 				}
@@ -1321,11 +1748,13 @@ export default function compactionModelExtension(pi: ExtensionAPI): void {
 
 		const fixedTokenHint =
 			effective.mode === "tokens"
-				? "（提示：切换更大窗口模型时推荐使用百分比，如 80%，可随模型窗口自动扩容）"
+				? effective.clampedToWindow
+					? `（受 80% 窗口上限约束，实际按 ${formatCompactTokens(effective.triggerTokens)} 触发）`
+					: "（小窗口模型自动按 min(阈值, 80% 窗口) 钳制；若需随大模型窗口缩放可用百分比如 80%）"
 				: "";
 		const overNotice =
 			usage?.tokens !== null && usage?.tokens !== undefined && usage.tokens >= effective.triggerTokens
-				? ` · 当前已用 ${formatCompactTokens(usage.tokens)}，将在下轮回复完成后自动压缩（或输入 /autocompact now 立即压缩）`
+				? ` · 当前已用 ${formatCompactTokens(usage.tokens)}，将在下一轮工具/回复边界自动压缩（或输入 /autocompact now 立即压缩）`
 				: "";
 
 		ctx.ui.notify(
@@ -1368,8 +1797,12 @@ export default function compactionModelExtension(pi: ExtensionAPI): void {
 				usedTokens !== null
 					? ` · 当前已用 ${formatCompactTokens(usedTokens)} (${((usedTokens / contextWindow) * 100).toFixed(1)}%)，距触发还剩 ~${formatCompactTokens(remaining!)}`
 					: "";
+			const clampedNote =
+				ac.mode === "tokens" && ac.clampedToWindow
+					? ` [已按 80% 窗口上限钳制]`
+					: "";
 			ctx.ui.notify(
-				`自动压缩配置 [${ac.source}]: ${ac.label} → 在 ~${formatCompactTokens(ac.triggerTokens)}/${formatCompactTokens(contextWindow)} (${pctTrigger}%) 触发${usagePart}`,
+				`自动压缩配置 [${ac.source}]: ${ac.label} → 在 ~${formatCompactTokens(ac.triggerTokens)}/${formatCompactTokens(contextWindow)} (${pctTrigger}%)${clampedNote} 轮内自动触发${usagePart}`,
 				"info",
 			);
 			return;
@@ -1530,7 +1963,7 @@ export default function compactionModelExtension(pi: ExtensionAPI): void {
 			{ value: "75%", label: "75% — 积极精简档 (防超长会话注意力退化)" },
 			{ value: "85%", label: "85% — 标准水位档" },
 			{ value: "90%", label: "90% — 宽松保留档" },
-			{ value: "200k", label: "200k — 固定 Token 水位 (如在大窗口模型上控成本)" },
+			{ value: "200k", label: "200k — 固定水位上限 min(200k, 80% 窗口)，兼顾控成本与轮内自动压缩" },
 			{ value: "status", label: "status — 查看当前自动压缩水位与剩余空间" },
 			{ value: "now", label: "now — 立即执行一次上下文压缩" },
 			{ value: "auto", label: "auto — 恢复 Pi 原生默认 (预留 16.4k 缓冲)" },
