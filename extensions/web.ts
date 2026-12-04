@@ -276,6 +276,8 @@ function parseRedditAtomFeed(xml: string): { title: string; content: string } | 
 	};
 }
 
+const MAX_FETCH_REDIRECTS = 10;
+
 function isPrivateOrMetadataIPv4(ip: string): boolean {
 	const parts = ip.split(".").map((n) => Number(n));
 	if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
@@ -298,7 +300,8 @@ function checkBlockedFetchUrl(rawUrl: string): string | null {
 	if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
 		return `unsupported protocol "${parsed.protocol}"`;
 	}
-	const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+	// As the URL parser writes it, without the brackets of an IPv6 literal or the dot that ends a full name.
+	const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
 	if (
 		host === "localhost" ||
 		host.endsWith(".localhost") ||
@@ -319,9 +322,13 @@ function checkBlockedFetchUrl(rawUrl: string): string | null {
 		if (/^(fc|fd)[0-9a-f]{2}:/i.test(host) || /^fe[89ab][0-9a-f]:/i.test(host)) {
 			return `private/link-local IPv6 "${host}"`;
 		}
-		const mapped = host.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/i);
-		if (mapped && isPrivateOrMetadataIPv4(mapped[1])) {
-			return `private/metadata IPv4-mapped IPv6 "${host}"`;
+		// IPv4-mapped: the parser turns `::ffff:127.0.0.1` into `::ffff:7f00:1`.
+		const mapped = host.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+		if (mapped) {
+			const [high, low] = [parseInt(mapped[1], 16), parseInt(mapped[2], 16)];
+			if (isPrivateOrMetadataIPv4([high >> 8, high & 255, low >> 8, low & 255].join("."))) {
+				return `private/metadata IPv4-mapped IPv6 "${host}"`;
+			}
 		}
 	}
 	return null;
@@ -720,33 +727,39 @@ export default function webExtension(pi: ExtensionAPI): void {
 				const allowPrivate =
 					process.env.PI_WEB_FETCH_ALLOW_PRIVATE === "1" ||
 					process.env.PI_WEB_FETCH_ALLOW_PRIVATE === "true";
-				if (!allowPrivate) {
-					const blockedReason = checkBlockedFetchUrl(url);
-					if (blockedReason) {
+
+				// Redirects are followed here, one at a time: no address is asked before it has been checked.
+				// A name that resolves to a private address is not caught (nothing is resolved here).
+				let target = url;
+				let response: Response;
+				for (let hop = 0; ; hop++) {
+					const blocked = allowPrivate ? null : checkBlockedFetchUrl(target);
+					if (blocked) {
 						throw new Error(
-							`Blocked direct fetch to ${blockedReason}. Use bash/curl for local services or set PI_WEB_FETCH_ALLOW_PRIVATE=1.`,
+							hop === 0
+								? `Blocked direct fetch to ${blocked}. Use bash/curl for local services or set PI_WEB_FETCH_ALLOW_PRIVATE=1.`
+								: `Blocked redirect to ${blocked}.`,
 						);
 					}
-				}
-
-				const response = await fetchWithRetry(
-					url,
-					{
-						method: "GET",
-						headers: {
-							"User-Agent":
-								"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-							Accept: "text/markdown, text/html, application/json, text/plain;q=0.9, */*;q=0.8",
+					response = await fetchWithRetry(
+						target,
+						{
+							method: "GET",
+							redirect: "manual",
+							headers: {
+								"User-Agent":
+									"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+								Accept: "text/markdown, text/html, application/json, text/plain;q=0.9, */*;q=0.8",
+							},
 						},
-					},
-					signal,
-				);
-
-				if (!allowPrivate && response.url) {
-					const redirectBlocked = checkBlockedFetchUrl(response.url);
-					if (redirectBlocked) {
-						throw new Error(`Blocked redirect to ${redirectBlocked}.`);
+						signal,
+					);
+					const location = response.status >= 300 && response.status < 400 ? response.headers.get("location") : null;
+					if (!location) break;
+					if (hop >= MAX_FETCH_REDIRECTS) {
+						throw new Error(`More than ${MAX_FETCH_REDIRECTS} redirects`);
 					}
+					target = new URL(location, target).toString();
 				}
 
 				if (!response.ok) {
