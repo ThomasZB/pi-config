@@ -5,6 +5,7 @@ import { stripVTControlCharacters } from "node:util";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
+import research from "./extensions/research-loop.ts";
 import checkpoint from "./extensions/git-checkpoint.ts";
 import memory from "./extensions/memory.ts";
 import plan from "./extensions/plan-mode/index.ts";
@@ -35,6 +36,56 @@ function register(extension, overrides = {}) {
 	});
 	return { hooks, tool, commands, messages, records };
 }
+
+function researchSession(branch = []) {
+	const { hooks, commands, messages } = register(research, {
+		appendEntry(customType, data) { branch.push({ type: 'custom', customType, data }); },
+	});
+	const ctx = { sessionManager: { getBranch: () => branch }, isIdle: () => true,
+		hasPendingMessages: () => false, ui: { notify: noop } };
+	hooks.session_start({}, ctx);
+	return { branch, messages, hooks, ctx, command: args => commands.research.handler(args, ctx),
+		finish(text, outcome = 'completed') {
+			const result = hooks.agent_before_settle({ outcome, entries: [], context: { pendingMessages: [],
+				llmMessages: [{ role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text }] }] } }, ctx);
+			branch.push(...(result?.entries ?? []));
+			return result?.continue;
+		} };
+}
+
+test('research requires explicit activation and stops on completion, missing marker, error or repeat', async () => {
+	for (const [text, outcome] of [['RESEARCH_DONE'], ['no marker'], ['RESEARCH_NEXT: b', 'error'], ['RESEARCH_NEXT: a']]) {
+		const s = researchSession();
+		await s.command('999 unsafe');
+		assert.equal(s.messages.length, 0);
+		await s.command('3 experiment');
+		assert.equal(s.finish('RESEARCH_NEXT: a'), true);
+		assert.equal(s.finish(text, outcome), undefined);
+		assert.equal(s.finish('RESEARCH_NEXT: c'), undefined);
+	}
+});
+
+test('research pauses on abort, manual input and session switch, then resumes only by command', async () => {
+	const s = researchSession();
+	await s.command('3 experiment');
+	assert.equal(s.finish('RESEARCH_NEXT: a'), true);
+	s.hooks.agent_settled({ aborted: true }, s.ctx);
+	assert.equal(s.finish('RESEARCH_NEXT: b'), undefined);
+	const r = researchSession(s.branch);
+	assert.equal(r.finish('RESEARCH_NEXT: b'), undefined);
+	await r.command('resume');
+	assert.match(r.messages[0].message.content, /2\/3/);
+	r.hooks.input({source:'interactive'}, r.ctx);
+	assert.equal(r.finish('RESEARCH_NEXT: b'), undefined);
+	await r.command('resume');
+	assert.equal(r.finish('RESEARCH_NEXT: b'), true);
+	await r.command('pause');
+	assert.equal(r.finish('RESEARCH_NEXT: c'), undefined);
+	await r.command('stop');
+	const stopped = researchSession(s.branch);
+	await stopped.command('resume');
+	assert.equal(stopped.messages.length, 0);
+});
 
 test("session start clears the previous checkpoint", async () => {
 	const { hooks } = register(checkpoint, { exec: async () => ({ stdout: "ref", code: 0 }) });

@@ -255,6 +255,16 @@ Remaining bundled extensions:
 | `notify.ts` | Terminal notification on completion via OSC 777, OSC 99, or Windows toast |
 | `titlebar-spinner.ts` | Braille spinner in the terminal title bar while the agent is running |
 
+## Research loop (Pi 1.10.0)
+
+Run `/research 4 Compare two retrieval strategies on offline fixtures and document results` to start up to four rounds in the current session. The default is off. Each round may involve multiple model requests and tools. The limit (1–20) counts rounds, with no separate time or spending cap.
+
+- `/research status` shows progress. `/research pause` disables automatic continuation. Escape aborts the current work.
+- `/research resume` retries the interrupted round from the current branch. Review partial changes first. Reloading, navigating or reopening a session always leaves the loop paused.
+- `/research stop` clears the checkpoint. A new ordinary prompt also pauses automatic continuation.
+
+Only the final assistant line `RESEARCH_NEXT: <next step>` requests another round. Missing or immediately repeated steps, errors, or `RESEARCH_PAUSE` pause the loop. `RESEARCH_DONE` or reaching the limit ends it. This extension runs inside Pi with the session's existing tools and permissions. It never starts a background process. For an offline integration test run `node --test tests/research-rpc.mjs` with Pi on PATH.
+
 ## Configuration
 
 [`settings.example.json`](settings.example.json) shows the settings used for a fresh script install.
