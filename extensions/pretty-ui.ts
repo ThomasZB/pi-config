@@ -1,47 +1,19 @@
 /**
- * Pretty UI Extension
- *
- * 1. Prompt Arrow Editor (`❯ `) with Hover & Breathing Border:
- *    - Dynamic colored prompt indicator (`❯ `) in front of the input editor:
- *      - Normal prompt: `❯ ` (accent color)
- *      - Slash command (`/plan`, `/reload`): `❯ ` (warning color)
- *      - Shell command (`!ls`, `!!pwd`): `❯ ` (bashMode color)
- *      - Multiline continuation: `· ` (muted color)
- *    - Hovering over the input box highlights the border and prompt arrow (`✦ ❯ `)
- *    - While the agent is thinking/running commands, the input border and prompt gently breathe in Truecolor RGB!
- *
- * 2. Rich Markdown Rendering (No raw `###`, ```` ``` ````, or `- ` markers):
- *    - Headings: `◆ H1`, `▎ H2`, `▸ H3`, `• H4` with clean typography
- *    - Code blocks: Framed code cards (`╭─ lang ───`, `│ code`, `╰──────────`)
- *    - Lists & tasks: `•` / `◦` / `▪` bullets and `☑` / `☐` task checkboxes
- *    - Highlighted inline bold (`**text**`) and code spans (`` `code` ``)
- *
- * 3. Claude-Style Compact Thinking + Breathing Light & Hover:
- *    - While streaming thinking: shows a live RGB breathing orb & wave (`◉ 思考中 ••• <最新一行>`)
- *    - Intermediate thinking before tool calls: automatically folds away (0 lines) once tool execution starts
- *    - Final answer thinking: collapses into a single clickable line (`▸ 💭 已思考 (N 行)`), lights up on mouse hover!
- *
- * 4. Claude-Style Consecutive Command Grouping + Standalone File Change Cards:
- *    - Read/search/bash commands (2+ in a row):
- *      - Running: RGB breathing progress bar `▰▰▱` + live elapsed timer + currently executing command
- *      - Done: 2-line summary card, lights up on mouse hover (`▶ ... [ ✦ 点击展开全部 N 步历史 ]`)
- *      - Expanded history: each step row individually highlights when hovered (`├─ 2. ▶ ... [ ✦ 点击查看详情 ]`)!
- *    - File modifications (`edit`, `write`, or `codemode` with file edits):
- *      - Always broken out as standalone cards in the chat stream (never buried inside a collapsed command group)
- *      - Default view shows a balanced compact diff/content thumbnail (up to 8 lines with 1-line context & stats)
- *      - Click (or Ctrl+O) toggles between the compact thumbnail and the full diff/content view!
+ * Theme-aware editor, markdown, collapsible reasoning and tool history.
+ * File modifications retain their own preview. Running work shares one pulse
+ * with the prompt, and completed work falls back to static summaries.
  */
 
 import { homedir } from "node:os";
 import {
 	AssistantMessageComponent,
-	type BashToolDetails,
 	CompactionSummaryMessageComponent,
 	CustomEditor,
-	type EditToolDetails,
 	type ExtensionAPI,
 	formatReadLineRange,
+	getLanguageFromPath,
 	getMarkdownTheme,
+	highlightCode,
 	InteractiveMode,
 	type KeybindingsManager,
 	type ReadToolDetails,
@@ -65,10 +37,13 @@ import {
 	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 
+import { stripVTControlCharacters } from "node:util";
+import type { SubagentDetails } from "./subagent/index.ts";
+
 const PROMPT_PREFIX_WIDTH = 2;
 const GLOBAL_STATE_KEY = Symbol.for("pretty-ui:globalState");
 
-type Rgb = [number, number, number];
+const reduceMotion = process.env.PI_REDUCE_MOTION === "1";
 
 interface GlobalPrettyState {
 	theme?: Theme;
@@ -83,6 +58,7 @@ interface GlobalPrettyState {
 	agentBusy: boolean;
 	lastActiveRenderAt: number;
 	animTimer?: ReturnType<typeof setInterval>;
+	lastFrameAt?: number;
 }
 
 function getGlobalState(): GlobalPrettyState {
@@ -122,53 +98,36 @@ function setActiveTui(tui?: TUI): void {
 	}
 }
 
-// ============================================================================
-// Truecolor RGB Breathing & Hover Animation Engine
-// ============================================================================
-const COLOR_PURPLE: Rgb = [187, 154, 247]; // #bb9af7
-const COLOR_CYAN: Rgb = [125, 207, 255]; // #7dcfff
-const COLOR_BLUE: Rgb = [122, 162, 247]; // #7aa2f7
-const COLOR_TEAL: Rgb = [115, 218, 202]; // #73daca
-const COLOR_AMBER: Rgb = [255, 158, 100]; // #ff9e64
-const COLOR_MUTED_BORDER: Rgb = [59, 66, 97]; // #3b4261
-const COLOR_DIM_SLATE: Rgb = [86, 95, 137]; // #565f89
-
-function rgbFg([r, g, b]: Rgb, text: string): string {
-	return `\x1b[38;2;${Math.round(r)};${Math.round(g)};${Math.round(b)}m${text}\x1b[39m`;
+// Interpolate only truecolor foregrounds. Indexed palettes and unstyled terminals
+// keep their original colors, including when the theme changes mid-session.
+function tint(base: string, accent: string, amount: number): string {
+	const rgb = /\x1b\[38;2;(\d+);(\d+);(\d+)m/;
+	const from = rgb.exec(base);
+	const to = rgb.exec(accent);
+	if (!from || !to) return accent;
+	const mixed = [1, 2, 3].map(i => Math.round(Number(from[i]) * (1 - amount) + Number(to[i]) * amount));
+	return accent.replace(rgb, `\x1b[38;2;${mixed.join(";")}m`);
 }
 
-function lerpRgb(c1: Rgb, c2: Rgb, t: number): Rgb {
-	const clamped = Math.max(0, Math.min(1, t));
-	return [
-		c1[0] + (c2[0] - c1[0]) * clamped,
-		c1[1] + (c2[1] - c1[1]) * clamped,
-		c1[2] + (c2[2] - c1[2]) * clamped,
-	];
+function pulse(text: string): string {
+	const accent = fg("accent", text);
+	if (reduceMotion) return accent;
+	const phase = (1 - Math.cos(performance.now() * Math.PI / 1200)) / 2;
+	return tint(fg("borderMuted", text), accent, 0.35 + 0.65 * phase);
 }
 
-function breathePhase(speed = 3.2, offset = 0): number {
-	const nowSec = Date.now() / 1000;
-	return (Math.sin(nowSec * speed + offset) + 1) / 2;
+function disclosure(expanded: boolean, hovered: boolean): string {
+	return fg(hovered ? "accent" : "muted", expanded ? "▾" : "▸");
 }
 
-function breatheText(text: string, c1: Rgb, c2: Rgb, speed = 3.2, offset = 0): string {
-	return rgbFg(lerpRgb(c1, c2, breathePhase(speed, offset)), text);
-}
-
-/**
- * Renders a 3-dot or 3-bar phase-shifted RGB wave (`●•·` or `▰▰▰`) that ripples smoothly.
- */
-function renderBreathingWave(c1: Rgb, c2: Rgb, glyphs: [string, string, string] = ["●", "●", "●"]): string {
-	const d0 = breatheText(glyphs[0], c1, c2, 4.2, 0);
-	const d1 = breatheText(glyphs[1], c1, c2, 4.2, -1.1);
-	const d2 = breatheText(glyphs[2], c1, c2, 4.2, -2.2);
-	return `${d0}${d1}${d2}`;
-}
-
-function renderBreathingOrb(c1: Rgb, c2: Rgb): string {
-	const p = breathePhase(3.8, 0);
-	const glyph = p > 0.65 ? "◉" : p > 0.3 ? "◎" : "◈";
-	return rgbFg(lerpRgb(c1, c2, p), glyph);
+// Timings and change counts share a right edge. Hints only occupy spare space.
+function summaryRow(width: number, title: string, detail = "", hint = ""): string {
+	if (width <= 0) return "";
+	const right = visibleWidth(detail) + 8 <= width ? detail : "";
+	const room = width - (right ? visibleWidth(right) + 2 : 0);
+	let left = truncateToWidth(title, room, "…");
+	if (hint && visibleWidth(left) + visibleWidth(hint) + 2 <= room) left += "  " + fg("accent", hint);
+	return right ? left + " ".repeat(width - visibleWidth(left) - visibleWidth(right)) + right : left;
 }
 
 function markAnimationActive(): void {
@@ -188,8 +147,9 @@ function ensureAnimTimer(): void {
 			st.animTimer = undefined;
 			return;
 		}
-		st.tui?.requestRender();
-	}, 85);
+		// Token, input and resize events already draw the pulse. Fill gaps only.
+		if (now - (st.lastFrameAt ?? 0) >= (reduceMotion ? 450 : 30)) st.tui?.requestRender();
+	}, reduceMotion ? 500 : 50);
 	st.animTimer.unref?.();
 }
 
@@ -247,7 +207,7 @@ const fg = (color: any, text: string): string => {
 				return md.codeBlock(text);
 			case "error":
 			case "toolDiffRemoved":
-				return `\x1b[38;2;247;118;142m${text}\x1b[39m`;
+				return md.bold(text);
 			case "toolTitle":
 			case "mdCode":
 				return md.code(text);
@@ -294,6 +254,7 @@ function shortenPath(filePath: string): string {
 function formatDuration(durationMs?: number): string {
 	if (durationMs === undefined || durationMs < 50) return "";
 	if (durationMs < 1000) return `${Math.round(durationMs)}ms`;
+	if (durationMs >= 60_000) return elapsedLabel(durationMs);
 	return `${(durationMs / 1000).toFixed(1)}s`;
 }
 
@@ -341,14 +302,14 @@ function installRichMarkdownRenderer(): void {
 		let result = "";
 		for (const token of tokens) {
 			if (token.type === "strong" && !isCustomContext) {
-				const boldStyleFn = (t: string) => this.theme.heading(this.theme.bold(t));
+				const boldStyleFn = (t: string) => this.theme.bold(t);
 				const inner = this.renderInlineTokens(token.tokens || [], {
 					applyText: boldStyleFn,
 					stylePrefix: this.getStylePrefix(boldStyleFn),
 				});
 				result += boldStyleFn(inner) + stylePrefix;
 			} else if (token.type === "codespan") {
-				result += this.theme.bold(this.theme.code(token.text)) + stylePrefix;
+				result += this.theme.code(token.text) + stylePrefix;
 			} else {
 				result += origRenderInline.call(this, [token], resolvedStyleContext);
 			}
@@ -369,10 +330,8 @@ function installRichMarkdownRenderer(): void {
 		switch (token.type) {
 			case "heading": {
 				const depth: number = token.depth || 1;
-				const headingStyleFn =
-					depth === 1
-						? (text: string) => this.theme.heading(this.theme.bold(this.theme.underline(text)))
-						: (text: string) => this.theme.heading(this.theme.bold(text));
+				const headingStyleFn = (text: string) => depth <= 2
+					? this.theme.heading(this.theme.bold(text)) : this.theme.bold(text);
 
 				const headingStyleContext = {
 					applyText: headingStyleFn,
@@ -380,18 +339,11 @@ function installRichMarkdownRenderer(): void {
 				};
 				const headingText = this.renderInlineTokens(token.tokens || [], headingStyleContext);
 
-				let badge = "";
-				if (depth === 1) {
-					badge = this.theme.heading(this.theme.bold("◆ "));
-				} else if (depth === 2) {
-					badge = this.theme.heading(this.theme.bold("▎ "));
-				} else if (depth === 3) {
-					badge = this.theme.listBullet(this.theme.bold("▸ "));
-				} else {
-					badge = this.theme.listBullet("• ");
+				const badge = depth === 1 && width >= 6 ? fg("accent", "▎ ") : "";
+				const indent = " ".repeat(visibleWidth(badge));
+				for (const line of wrapTextWithAnsi(headingText, Math.max(1, width - visibleWidth(badge)))) {
+					lines.push((lines.length ? indent : badge) + line);
 				}
-
-				lines.push(`${badge}${headingText}`);
 				if (nextTokenType && nextTokenType !== "space") {
 					lines.push("");
 				}
@@ -399,28 +351,21 @@ function installRichMarkdownRenderer(): void {
 			}
 
 			case "code": {
-				const lang = (token.lang || "").trim();
-				const boxWidth = Math.max(16, Math.min(width, 76));
+				const lang = (token.lang || "").trim().split(/\s+/)[0];
 				const borderStyle = (s: string) => this.theme.codeBlockBorder(s);
+				const frameWidth = Math.min(width, 76);
+				const label = lang && frameWidth >= 10 ? ` ${truncateToWidth(lang, frameWidth - 7, "…")} ` : "";
+				const start = label ? borderStyle("╭─") + this.theme.code(label) : borderStyle("╭");
+				lines.push(start + borderStyle("─".repeat(Math.max(0, frameWidth - visibleWidth(start)))));
 
-				if (lang) {
-					const label = ` ${lang} `;
-					const dashCount = Math.max(2, boxWidth - 3 - visibleWidth(label));
-					lines.push(
-						`${borderStyle("╭─")}${this.theme.code(this.theme.bold(label))}${borderStyle("─".repeat(dashCount))}`,
-					);
-				} else {
-					lines.push(borderStyle(`╭${"─".repeat(Math.max(2, boxWidth - 1))}`));
-				}
-
-				const codeInnerWidth = Math.max(1, width - 3);
+				const codeInnerWidth = Math.max(1, width - 2);
 				const rawCodeLines: string[] = this.theme.highlightCode
-					? this.theme.highlightCode(token.text, token.lang)
+					? this.theme.highlightCode(token.text, lang)
 					: String(token.text ?? "")
 							.split("\n")
 							.map((l: string) => this.theme.codeBlock(l));
 
-				const leftBar = borderStyle("│ ");
+				const leftBar = width > 2 ? borderStyle("│ ") : "";
 				for (const hlLine of rawCodeLines) {
 					const wrapped = wrapTextWithAnsi(hlLine, codeInnerWidth);
 					if (wrapped.length === 0) {
@@ -432,7 +377,7 @@ function installRichMarkdownRenderer(): void {
 					}
 				}
 
-				lines.push(borderStyle(`╰${"─".repeat(Math.max(2, boxWidth - 1))}`));
+				lines.push(borderStyle(`╰${"─".repeat(Math.max(0, frameWidth - 1))}`));
 				if (nextTokenType && nextTokenType !== "space") {
 					lines.push("");
 				}
@@ -528,7 +473,7 @@ function installRichMarkdownRenderer(): void {
 }
 
 // ============================================================================
-// 2. Claude-Style Compact Thinking + Breathing Light & Hover
+// 2. Collapsible reasoning
 // ============================================================================
 const ORIG_ASSISTANT_UPDATE_KEY = Symbol.for("pretty-ui:origAssistantUpdate");
 const ORIG_ASSISTANT_SET_HIDE_KEY = Symbol.for("pretty-ui:origAssistantSetHide");
@@ -602,37 +547,19 @@ class InteractiveThinkingBlock implements Component {
 		const hidden = this.isHidden();
 		const hovered = isHovered(this.host, this.runIndex);
 
-		// 1. Live streaming thinking with breathing RGB orb & wave
 		if (this.host.isStreaming && !this.hasTextAfter && !this.hasTools && hidden) {
 			markAnimationActive();
-			const orb = renderBreathingOrb(COLOR_PURPLE, COLOR_CYAN);
-			const wave = renderBreathingWave(COLOR_PURPLE, COLOR_CYAN, ["•", "•", "•"]);
-			const label = breatheText("思考中", COLOR_PURPLE, COLOR_CYAN, 3.2, 0);
-			const snippet = truncateToWidth(this.lastLine.replace(/^#+\s*/, ""), Math.max(20, width - 24), "…");
-			return [`${pad}${orb} ${bold(label)} ${wave} ${italic(fg("thinkingText", snippet))}`];
+			const snippet = this.lastLine.replace(/^#+\s*/, "");
+			return [summaryRow(width, `${pad}${pulse("◉")} ${fg("accent", "思考中")}  ${fg("thinkingText", snippet)}`)];
 		}
 
-		// 2. Collapsed thinking summary (reacts to mouse hover!)
-		if (hidden) {
-			if (hovered) {
-				const chevron = rgbFg(COLOR_CYAN, bold("▶"));
-				const title = rgbFg(COLOR_PURPLE, bold(`💭 已思考 (${this.lineCount} 行)`));
-				const badge = rgbFg(COLOR_CYAN, bold("[ ✦ 点击展开推理过程 ]"));
-				return [`${pad}${chevron} ${title}  ${badge}`];
-			}
-			return [
-				`${pad}${fg("borderMuted", "▸")} ${fg("muted", "💭 已思考")} ${fg("dim", `(${this.lineCount} 行 · 点击或 Ctrl+T 展开)`)}`,
-			];
-		}
-
-		// 3. Expanded thinking block (reacts to mouse hover on header!)
-		const header = hovered
-			? `${pad}${rgbFg(COLOR_CYAN, bold("▼"))} ${rgbFg(COLOR_PURPLE, bold(`💭 思考过程 (${this.lineCount} 行)`))}  ${rgbFg(COLOR_AMBER, bold("[ ✦ 点击收起 ]"))}`
-			: `${pad}${fg("accent", "▾")} ${fg("muted", "💭 思考过程")} ${fg("dim", `(${this.lineCount} 行 · 点击收起)`)}`;
-
+		const title = fg(hovered ? "accent" : "muted", hidden ? "已思考" : "思考过程");
+		const header = summaryRow(width, `${pad}${disclosure(!hidden, hovered)} ${title} ${fg("dim", `· ${this.lineCount} 行`)}`,
+			"", hovered ? "Ctrl+T" : "");
+		if (hidden) return [header];
 		const lines = [header];
-		const bodyPrefix = `${pad}  ${hovered ? rgbFg(COLOR_PURPLE, "▎") : fg("borderMuted", "▎")} `;
-		const innerWidth = Math.max(12, width - visibleWidth(bodyPrefix));
+		const bodyPrefix = `${pad}  ${fg("borderMuted", "│")} `;
+		const innerWidth = Math.max(1, width - visibleWidth(bodyPrefix));
 		for (const rawLine of this.fullThinking.split("\n")) {
 			const wrapped = wrapTextWithAnsi(italic(fg("thinkingText", rawLine)), innerWidth);
 			if (wrapped.length === 0) {
@@ -695,6 +622,10 @@ function createPrettyMarkdownTransform(
 	};
 }
 
+// Pi Markdown keeps reusable block layout on the component itself. Hold on to
+// streaming blocks only until the final update, which runs the final transformers.
+const streamingText = new WeakMap<object, Map<number, Markdown>>();
+
 function installCompactThinkingRenderer(): void {
 	const proto = AssistantMessageComponent.prototype as any;
 
@@ -724,6 +655,9 @@ function installCompactThinkingRenderer(): void {
 			return origUpdateContent.call(this, message, isStreaming);
 		}
 
+		const blocks = isStreaming ? streamingText.get(this) ?? new Map<number, Markdown>() : undefined;
+		if (blocks) streamingText.set(this, blocks);
+		else streamingText.delete(this);
 		this.lastMessage = message;
 		this.isStreaming = isStreaming;
 		this.contentContainer.clear();
@@ -749,17 +683,17 @@ function installCompactThinkingRenderer(): void {
 			const content = message.content[i];
 			if (content.type === "text" && content.text.trim()) {
 				ensureTopSpacer();
-				this.contentContainer.addChild(
-					new Markdown(content.text.trim(), this.outputPad, 0, this.markdownTheme, undefined, {
-						transform: createPrettyMarkdownTransform(
-							"assistant",
-							() => this.isStreaming,
-							this.markdownTransformers,
-							this.messageId,
-							this.timestamp,
-						),
-					}),
-				);
+				let block = blocks?.get(i);
+				if (block) {
+					block.setText(content.text.trim());
+				} else {
+					block = new Markdown(content.text.trim(), this.outputPad, 0, this.markdownTheme, undefined, {
+						transform: createPrettyMarkdownTransform("assistant", () => this.isStreaming,
+							this.markdownTransformers, this.messageId, this.timestamp),
+					});
+					blocks?.set(i, block);
+				}
+				this.contentContainer.addChild(block);
 			} else if (content.type === "thinking") {
 				const thinkingBlocks: string[] = [];
 				for (; i < message.content.length; i++) {
@@ -775,6 +709,7 @@ function installCompactThinkingRenderer(): void {
 				const defaultHidden = !this.__forceExpandThinking;
 				const hidden = this.thinkingVisibilityOverrides.get(runIndex) ?? defaultHidden;
 
+				if (!hasText && (hasTools || !this.isStreaming) && hidden) continue;
 				const fullThinking = thinkingBlocks.join("\n\n");
 				const allLines = fullThinking
 					.split("\n")
@@ -786,11 +721,6 @@ function installCompactThinkingRenderer(): void {
 				const hasTextAfter = message.content
 					.slice(i + 1)
 					.some((c: any) => c.type === "text" && c.text?.trim());
-
-				// Intermediate tool-calling thought folds to 0 lines once toolCall starts
-				if (!hasText && (hasTools || !this.isStreaming) && hidden) {
-					continue;
-				}
 
 				ensureTopSpacer();
 				this.contentContainer.addChild(
@@ -834,7 +764,7 @@ function installCompactThinkingRenderer(): void {
 }
 
 // ============================================================================
-// 3. Claude-Style Consecutive Tool Grouping + Breathing Light & Hover
+// 3. Tool history and file previews
 // ============================================================================
 const ORIG_CONTAINER_ADD_KEY = Symbol.for("pretty-ui:origContainerAdd");
 const ORIG_CONTAINER_RENDER_KEY = Symbol.for("pretty-ui:origContainerRender");
@@ -906,329 +836,131 @@ function isFileModificationTool(toolComp: any): boolean {
 	return false;
 }
 
-function getConsecutiveToolGroup(toolComp: any): any[] {
-	if (isFileModificationTool(toolComp)) {
-		return [toolComp];
+// Build each group once per parent render. Scope it to that render so a new
+// message, expansion or an in-place tool update cannot leave stale boundaries.
+type GroupMember = { group: any[]; index: number };
+const renderingGroups = new WeakMap<Container, Map<object, GroupMember>>();
+
+function indexToolGroups(parent: Container): Map<object, GroupMember> {
+	const members = new Map<object, GroupMember>();
+	let group: any[] = [];
+	for (const child of parent.children) {
+		if (child instanceof ToolExecutionComponent) componentParents.set(child, parent);
+		if (child instanceof AssistantMessageComponent && !isAssistantShowingAnything(child)) continue;
+		if (child instanceof ToolExecutionComponent && !child["hideComponent"] &&
+			child["toolName"] !== "subagent" && !isFileModificationTool(child)) {
+			members.set(child, { group, index: group.length });
+			group.push(child);
+		} else if (group.length) group = [];
 	}
-
-	const parent = componentParents.get(toolComp);
-	if (!parent || !Array.isArray(parent.children)) {
-		return [toolComp];
-	}
-
-	const children: any[] = parent.children;
-	const myIdx = children.indexOf(toolComp);
-	if (myIdx === -1) {
-		return [toolComp];
-	}
-
-	const isTransparentIntermediate = (c: any): boolean => {
-		if (c instanceof ToolExecutionComponent) {
-			return !c["hideComponent"] && !isFileModificationTool(c);
-		}
-		if (c instanceof AssistantMessageComponent) {
-			return !isAssistantShowingAnything(c);
-		}
-		return false;
-	};
-
-	let startIdx = myIdx;
-	while (startIdx > 0 && isTransparentIntermediate(children[startIdx - 1])) {
-		startIdx--;
-	}
-
-	let endIdx = myIdx;
-	while (endIdx + 1 < children.length && isTransparentIntermediate(children[endIdx + 1])) {
-		endIdx++;
-	}
-
-	const group: any[] = [];
-	for (let i = startIdx; i <= endIdx; i++) {
-		if (
-			children[i] instanceof ToolExecutionComponent &&
-			!children[i].hideComponent &&
-			!isFileModificationTool(children[i])
-		) {
-			group.push(children[i]);
-		}
-	}
-
-	return group.length > 0 ? group : [toolComp];
+	return members;
 }
 
-function isToolGroupStillActiveInTurn(lastTool: any): boolean {
-	const st = getGlobalState();
-	if (!st.agentBusy) return false;
-	const parent = componentParents.get(lastTool);
-	if (!parent || !Array.isArray(parent.children)) return false;
-	const idx = parent.children.indexOf(lastTool);
-	if (idx === -1) return false;
-	for (let i = idx + 1; i < parent.children.length; i++) {
-		const child = parent.children[i];
-		if (child instanceof ToolExecutionComponent && !child["hideComponent"]) {
-			return false;
-		}
-		if (child instanceof AssistantMessageComponent) {
-			const msg = (child as any).lastMessage;
-			const hasText =
-				Array.isArray(msg?.content) && msg.content.some((c: any) => c.type === "text" && c.text?.trim());
-			if (hasText) return false;
-		}
-	}
-	return true;
+function getToolPosition(tool: object): GroupMember {
+	const parent = componentParents.get(tool);
+	const members = parent && (renderingGroups.get(parent) ?? indexToolGroups(parent));
+	return members?.get(tool) ?? { group: [tool], index: 0 };
 }
 
-function summarizeGroupCounts(group: any[]): string {
+const toolLabels = new Map([
+	["read", "读取"], ["grep", "搜索"], ["find", "查找"], ["ls", "列目录"],
+	["bash", "命令"], ["web_search", "联网搜索"], ["web_fetch", "网页"],
+]);
+
+function summarizeGroupCounts(group: { toolName: string }[]): string {
 	const counts = new Map<string, number>();
-	for (const t of group) {
-		const name = String(t.toolName || "tool");
+	for (const tool of group) {
+		const name = String(tool.toolName || "tool");
 		counts.set(name, (counts.get(name) ?? 0) + 1);
 	}
-	const parts: string[] = [];
-	for (const [name, count] of counts.entries()) {
-		parts.push(count > 1 ? `${name} ×${count}` : name);
-	}
-	return parts.join(", ");
+	return Array.from(counts, ([name, count]) => `${toolLabels.get(name) ?? name} ${count}`).join(" · ");
 }
 
 function formatSingleToolLine(
-	toolComp: any,
-	maxWidth: number,
-	opts: { showChevron?: boolean; expanded?: boolean; hovered?: boolean; pulseFront?: boolean } = {},
+	tool: any,
+	width: number,
+	opts: { expanded?: boolean; hovered?: boolean; nested?: boolean; hint?: string } = {},
 ): string {
-	const toolName = String(toolComp.toolName || "tool");
-	const args = toolComp.args || {};
-	const result = toolComp.result;
-	const isPartial = Boolean(toolComp.isPartial);
-	const isError = Boolean(result?.isError);
-	const hovered = Boolean(opts.hovered);
-	const pulseFront = Boolean(opts.pulseFront) || isPartial;
+	const name = String(tool.toolName || "tool");
+	const args = tool.args ?? {};
+	const result = tool.result;
+	const running = tool.isPartial || !result;
+	const failed = result?.isError && !running;
+	const file = name === "edit" || name === "write";
+	const { hovered, expanded, nested } = opts;
+	const chevron = nested && expanded === undefined ? "" : disclosure(Boolean(expanded), Boolean(hovered)) + " ";
+	const status = failed ? fg("error", "✗ ") : running && !nested ? pulse("◉ ") : "";
+	const verb = name === "bash" ? "$" : name;
+	const label = fg(hovered || running ? "accent" : "muted", nested && expanded !== undefined ? verb.padEnd(6) : verb);
+	const prefix = `${chevron}${status}${label}  `;
+	const duration = running && tool.__startedAt ? Date.now() - tool.__startedAt : result?.durationMs;
+	let detail = nested && expanded === undefined ? "" : fg("muted", formatDuration(duration));
+	let subject = "";
+	let note = "";
+	const output = file ? "" : extractText(result).trim();
+	const count = output ? output.split("\n").length : 0;
+	const data = result?.details;
 
-	let durationMs = !isPartial ? result?.durationMs : undefined;
-	if (isPartial && toolComp.__startedAt) {
-		durationMs = Date.now() - toolComp.__startedAt;
-	}
-	const durStr = formatDuration(durationMs);
-
-	const chevron = opts.showChevron
-		? opts.expanded
-			? hovered
-				? `${rgbFg(COLOR_CYAN, bold("▼"))} `
-				: `${fg("accent", "▾")} `
-			: hovered
-				? `${rgbFg(COLOR_CYAN, bold("▶"))} `
-				: `${fg("borderMuted", "▸")} `
-		: "";
-
-	const statusIcon = pulseFront
-		? `${renderBreathingWave(COLOR_AMBER, COLOR_CYAN, ["▰", "▰", "▰"])} ${renderBreathingOrb(COLOR_AMBER, COLOR_CYAN)}${!isPartial && !isError ? ` ${fg("success", "✓")}` : ""}`
-		: isError
-			? fg("error", "✗")
-			: fg("success", "✓");
-
-	let callDesc = "";
-	let resultDesc = "";
-
-	if (toolName === "bash" || toolName === "powershell") {
-		const rawCmd = String(args?.command ?? "…")
-			.replace(/\r?\n/g, " ↵ ")
-			.trim();
-		const cmdShort = truncateToWidth(rawCmd, Math.max(20, Math.min(52, maxWidth - 34)), "…");
-		const cmdStyled = hovered ? rgbFg(COLOR_CYAN, bold(cmdShort)) : fg("toolTitle", cmdShort);
-		callDesc = `${fg("bashMode", bold("$"))} ${cmdStyled}`;
-
-		const out = extractText(result).trim();
-		const lines = out ? out.split("\n") : [];
-		if (isPartial) {
-			const lastLine = lines.filter(Boolean).pop() ?? "";
-			const wave = renderBreathingWave(COLOR_AMBER, COLOR_CYAN, ["•", "•", "•"]);
-			resultDesc = lastLine
-				? `${wave} ${fg("dim", truncateToWidth(lastLine.trim(), 28, "…"))}`
-				: `${breatheText("Running", COLOR_AMBER, COLOR_CYAN, 3.6)} ${wave}`;
-		} else if (isError) {
-			resultDesc = fg("error", `Failed (${lines.length} lines)`);
-		} else if (lines.length === 0 || out === "(no output)") {
-			resultDesc = fg("dim", "done");
-		} else if (lines.length === 1 && visibleWidth(lines[0]!) <= 36) {
-			resultDesc = fg("muted", lines[0]!.trim());
-		} else {
-			resultDesc = fg("muted", `${lines.length} lines`);
-		}
-	} else if (toolName === "read") {
-		const p = shortenPath(String(args?.path ?? ""));
-		const range = formatReadLineRange(args?.offset, args?.limit);
-		const pathStyled = hovered ? rgbFg(COLOR_CYAN, bold(p)) : fg("accent", p);
-		callDesc = `${fg("mdLink", "📖")} ${fg("toolTitle", bold("read"))} ${pathStyled}${range ? fg("warning", range) : ""}`;
-
-		if (isPartial) {
-			resultDesc = `${breatheText("Reading", COLOR_CYAN, COLOR_PURPLE, 3.6)} ${renderBreathingWave(COLOR_CYAN, COLOR_PURPLE, ["•", "•", "•"])}`;
-		} else if (isError) {
-			const errLine = extractText(result).split("\n")[0] || "Read failed";
-			resultDesc = fg("error", truncateToWidth(errLine, 36, "…"));
-		} else if (result?.content?.some((c: any) => c.type === "image")) {
-			resultDesc = fg("muted", "image");
-		} else if (typeof (result?.details as any)?.deduplicatedFromSeq === "number") {
-			resultDesc = fg("muted", `unchanged (#${(result.details as any).deduplicatedFromSeq})`);
-		} else {
-			const out = extractText(result);
-			const lineCount = out ? out.split("\n").length : 0;
-			const details = result?.details as ReadToolDetails | undefined;
-			const trunc = details?.truncation?.truncated ? `/${details.truncation.totalLines}` : "";
-			resultDesc = fg("muted", `${lineCount}${trunc} lines`);
-		}
-	} else if (toolName === "edit") {
-		const p = shortenPath(String(args?.path ?? args?.file_path ?? ""));
-		const details = result?.details as EditToolDetails | undefined;
-		const firstLine = details?.firstChangedLine ? `:${details.firstChangedLine}` : "";
-		const pathStyled = hovered ? rgbFg(COLOR_CYAN, bold(`${p}${firstLine}`)) : `${fg("accent", bold(p))}${firstLine ? fg("warning", firstLine) : ""}`;
-		callDesc = `${fg("warning", "✏️ ")} ${fg("toolTitle", bold("edit"))} ${pathStyled}`;
-
-		if (isPartial) {
-			resultDesc = `${breatheText("Applying", COLOR_AMBER, COLOR_CYAN, 3.6)} ${renderBreathingWave(COLOR_AMBER, COLOR_CYAN, ["•", "•", "•"])}`;
-		} else if (isError) {
-			const errLine = extractText(result).split("\n")[0] || "Edit failed";
-			resultDesc = fg("error", truncateToWidth(errLine, 36, "…"));
-		} else {
-			const stats = getEditDiffStats(toolComp);
-			if (stats.added > 0 || stats.removed > 0) {
-				resultDesc = `${fg("toolDiffAdded", bold(`+${stats.added}`))} ${fg("dim", "/")} ${fg("toolDiffRemoved", bold(`-${stats.removed}`))}`;
-			} else {
-				resultDesc = fg("muted", "applied");
+	switch (name) {
+		case "edit":
+		case "write": {
+			const path = shortenPath(String(args.path ?? args.file_path ?? ""));
+			const split = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\")) + 1;
+			const line = name === "edit" && data?.firstChangedLine ? `:${data.firstChangedLine}` : "";
+			if (!running && !failed) {
+				if (name === "edit") {
+					const { added, removed } = getEditDiffStats(tool);
+					detail = `${fg("toolDiffAdded", `+${added}`)}  ${fg("toolDiffRemoved", `−${removed}`)}`;
+				} else {
+					const content = String(args.content ?? "");
+					const bytes = Buffer.byteLength(content);
+					const size = bytes >= 1024 ? ` · ${(bytes / 1024).toFixed(1)} KB` : "";
+					detail = fg("muted", `${content ? content.split("\n").length : 0} 行${size}`);
+				}
 			}
+			subject = bold(fg(hovered ? "accent" : "text", path.slice(split))) + fg("dim", line);
+			if (split) subject += fg("muted", "  " + path.slice(0, split));
+			break;
 		}
-	} else if (toolName === "write") {
-		const p = shortenPath(String(args?.path ?? args?.file_path ?? ""));
-		const contentStr = typeof args?.content === "string" ? args.content : "";
-		const lineCount = contentStr ? contentStr.split("\n").length : 0;
-		const pathStyled = hovered ? rgbFg(COLOR_CYAN, bold(p)) : fg("accent", bold(p));
-		callDesc = `${fg("success", "📝")} ${fg("toolTitle", bold("write"))} ${pathStyled}`;
-		if (isPartial) {
-			resultDesc = `${breatheText("Writing", COLOR_TEAL, COLOR_CYAN, 3.6)} ${renderBreathingWave(COLOR_TEAL, COLOR_CYAN, ["•", "•", "•"])}`;
-		} else if (isError) {
-			resultDesc = fg("error", "Write failed");
-		} else {
-			const sizeStr = contentStr.length >= 1024 ? ` · ${(contentStr.length / 1024).toFixed(1)}KB` : "";
-			resultDesc = fg("muted", lineCount > 0 ? `${lineCount} lines${sizeStr}` : "written");
+		case "bash":
+		case "powershell":
+			subject = String(args.command ?? "…").trim().replace(/\r?\n/g, " ↵ ");
+			if (running) note = output.split("\n").at(-1) ?? "";
+			else if (count === 1 && output !== "(no output)" && visibleWidth(output) <= 36) note = output;
+			else if (count > 1) note = `${count} 行`;
+			break;
+		case "read": {
+			subject = shortenPath(String(args.path ?? "")) + formatReadLineRange(args.offset, args.limit);
+			const trunc = (data as ReadToolDetails | undefined)?.truncation;
+			if (result?.content?.some((c: any) => c.type === "image")) note = "图片";
+			else if (typeof data?.deduplicatedFromSeq === "number") note = `未改变 #${data.deduplicatedFromSeq}`;
+			else if (!running) note = `${count}${trunc?.truncated ? `/${trunc.totalLines}` : ""} 行`;
+			break;
 		}
-	} else if (toolName === "web_search") {
-		const q = truncateToWidth(String(args?.query ?? ""), 48, "…");
-		const qStyled = hovered ? rgbFg(COLOR_CYAN, bold(`"${q}"`)) : fg("accent", `"${q}"`);
-		callDesc = `${fg("mdLink", "🌐")} ${fg("toolTitle", bold("web_search"))} ${qStyled}`;
-		if (isPartial) {
-			resultDesc = `${breatheText("Searching", COLOR_CYAN, COLOR_PURPLE, 3.6)} ${renderBreathingWave(COLOR_CYAN, COLOR_PURPLE, ["•", "•", "•"])}`;
-		} else if (isError) {
-			resultDesc = fg("error", "Search failed");
-		} else {
-			const count = result?.details?.resultCount;
-			resultDesc = fg("muted", typeof count === "number" ? `${count} results` : "done");
+		case "web_search":
+			subject = String(args.query ?? "");
+			if (typeof data?.resultCount === "number") note = `${data.resultCount} 项`;
+			break;
+		case "web_fetch":
+			subject = String(args.url ?? "");
+			if (typeof data?.charCount === "number") note = `${data.charCount} 字符`;
+			break;
+		case "codemode": {
+			const calls = Array.from(String(args.code ?? "").matchAll(/\btools\.(\w+)\s*\(/g), m => ({ toolName: m[1] }));
+			subject = summarizeGroupCounts(calls) || "JavaScript";
+			break;
 		}
-	} else if (toolName === "web_fetch") {
-		const u = truncateToWidth(String(args?.url ?? ""), 52, "…");
-		const uStyled = hovered ? rgbFg(COLOR_CYAN, bold(u)) : fg("mdLink", u);
-		callDesc = `${fg("mdLink", "🔗")} ${fg("toolTitle", bold("web_fetch"))} ${uStyled}`;
-		if (isPartial) {
-			resultDesc = `${breatheText("Fetching", COLOR_CYAN, COLOR_PURPLE, 3.6)} ${renderBreathingWave(COLOR_CYAN, COLOR_PURPLE, ["•", "•", "•"])}`;
-		} else if (isError) {
-			resultDesc = fg("error", "Fetch failed");
-		} else {
-			const chars = result?.details?.charCount;
-			resultDesc = fg("muted", typeof chars === "number" ? `${(chars / 1024).toFixed(1)}KB` : "done");
-		}
-	} else if (toolName === "grep") {
-		const pat = truncateToWidth(String(args?.pattern ?? ""), 36, "…");
-		const p = args?.path ? ` ${fg("dim", shortenPath(String(args.path)))}` : "";
-		callDesc = `${fg("accent", "🔍")} ${fg("toolTitle", bold("grep"))} ${fg("accent", `"${pat}"`)}${p}`;
-		if (isPartial) {
-			resultDesc = `${breatheText("Searching", COLOR_CYAN, COLOR_PURPLE, 3.6)} ${renderBreathingWave(COLOR_CYAN, COLOR_PURPLE, ["•", "•", "•"])}`;
-		} else if (isError) {
-			resultDesc = fg("error", "Failed");
-		} else {
-			const out = extractText(result).trim();
-			const lines = out ? out.split("\n") : [];
-			resultDesc = fg("muted", out === "No matches found" ? "0 matches" : `${lines.length} lines`);
-		}
-	} else if (toolName === "find" || toolName === "ls") {
-		const pat = args?.pattern ? `"${truncateToWidth(String(args.pattern), 32, "…")}"` : "";
-		const p = args?.path ? shortenPath(String(args.path)) : ".";
-		callDesc = `${fg("accent", "📂")} ${fg("toolTitle", bold(toolName))} ${fg("accent", pat || p)}`;
-		if (isPartial) {
-			resultDesc = `${breatheText("Scanning", COLOR_CYAN, COLOR_PURPLE, 3.6)} ${renderBreathingWave(COLOR_CYAN, COLOR_PURPLE, ["•", "•", "•"])}`;
-		} else if (isError) {
-			resultDesc = fg("error", "Failed");
-		} else {
-			const out = extractText(result).trim();
-			const lines = out ? out.split("\n") : [];
-			resultDesc = fg("muted", `${lines.length} items`);
-		}
-	} else if (toolName === "codemode") {
-		const codeStr = String(args?.code ?? "");
-		const innerCounts = new Map<string, number>();
-		for (const m of codeStr.matchAll(/\btools\.([a-zA-Z0-9_]+)\s*\(/g)) {
-			const name = m[1]!;
-			innerCounts.set(name, (innerCounts.get(name) ?? 0) + 1);
-		}
-		const innerSummary =
-			innerCounts.size > 0
-				? Array.from(innerCounts.entries())
-						.map(([k, v]) => (v > 1 ? `${k} ×${v}` : k))
-						.join(", ")
-				: "JS sandbox";
-		callDesc = `${fg("warning", "⚡")} ${fg("toolTitle", bold("codemode"))} ${fg("accent", `(${innerSummary})`)}`;
-		if (isPartial) {
-			resultDesc = `${breatheText("Executing script", COLOR_AMBER, COLOR_CYAN, 3.6)} ${renderBreathingWave(COLOR_AMBER, COLOR_CYAN, ["•", "•", "•"])}`;
-		} else if (isError) {
-			resultDesc = fg("error", "Script failed");
-		} else {
-			const out = extractText(result).trim();
-			const lines = out ? out.split("\n") : [];
-			resultDesc = fg("muted", `${lines.length} lines`);
-		}
-	} else if (toolName === "session_recall") {
-		const action = String(args?.action ?? "recall");
-		const target = args?.query
-			? `"${truncateToWidth(String(args.query), 32, "…")}"`
-			: args?.seq !== undefined
-				? `#${args.seq}`
-				: args?.start_seq !== undefined
-					? `#${args.start_seq}..#${args.end_seq ?? ""}`
-					: args?.session_id
-						? String(args.session_id).slice(0, 12)
-						: String(args?.scope ?? "");
-		callDesc = `${fg("accent", "📚")} ${fg("toolTitle", bold("session_recall"))} ${fg("accent", action)}${target ? ` ${fg("muted", target)}` : ""}`;
-		if (isPartial) {
-			resultDesc = `${breatheText("Recalling", COLOR_CYAN, COLOR_PURPLE, 3.6)} ${renderBreathingWave(COLOR_CYAN, COLOR_PURPLE, ["•", "•", "•"])}`;
-		} else if (isError) {
-			resultDesc = fg("error", "Failed");
-		} else {
-			const out = extractText(result).trim();
-			const lines = out ? out.split("\n") : [];
-			resultDesc = fg("muted", `${lines.length} lines`);
-		}
-	} else {
-		const argPreview =
-			args?.path
-				? shortenPath(String(args.path))
-				: args?.pattern
-					? String(args.pattern)
-					: args?.action
-						? String(args.action)
-						: args?.task
-							? truncateToWidth(String(args.task), 36, "…")
-							: "";
-		callDesc = `${fg("accent", "🔧")} ${fg("toolTitle", bold(toolName))}${argPreview ? ` ${fg("accent", argPreview)}` : ""}`;
-		if (isPartial) {
-			resultDesc = `${breatheText("Running", COLOR_CYAN, COLOR_PURPLE, 3.6)} ${renderBreathingWave(COLOR_CYAN, COLOR_PURPLE, ["•", "•", "•"])}`;
-		} else if (isError) {
-			resultDesc = fg("error", "Failed");
-		} else {
-			const out = extractText(result).trim();
-			const lines = out ? out.split("\n") : [];
-			resultDesc = lines.length > 0 ? fg("muted", `${lines.length} lines`) : fg("dim", "done");
-		}
+		case "session_recall":
+			subject = [args.action, args.query ?? args.seq ?? args.start_seq ?? args.session_id ?? args.scope].join(" ");
+			break;
+		default:
+			subject = [args.pattern, args.path && shortenPath(String(args.path))].filter(Boolean).join("  ") || String(args.action ?? args.task ?? "");
+			if (count && !running) note = output === "No matches found" ? "无匹配" : `${count} 行`;
 	}
-
-	const durPart = durStr ? ` ${fg("dim", `· ${durStr}`)}` : "";
-	return `${chevron}${statusIcon} ${callDesc} ${fg("dim", "·")} ${resultDesc}${durPart}`;
+	if (!file) subject = fg(hovered ? "accent" : "text", subject);
+	const extra = note && !failed ? fg("dim", `  ·  ${note}`) : "";
+	const title = (prefix + subject + extra).replace(/[\r\n\t]/g, " ");
+	return summaryRow(width, title, detail, hovered ? opts.hint : "");
 }
 
 function getRawEditDiffLines(toolComp: any): string[] {
@@ -1360,18 +1092,46 @@ function buildCondensedDiffThumbnail(
 	return { previewLines: sliced, hiddenCount, totalChangeLines };
 }
 
-function styleSingleDiffLine(dLine: string): string {
-	const untabbed = dLine.replace(/\t/g, "  ");
-	if (untabbed.trim() === "..." || untabbed.trim() === "⋯") {
-		return fg("dim", "   ⋯");
-	}
-	if (untabbed.startsWith("+") && !untabbed.startsWith("+++")) {
-		return fg("toolDiffAdded", untabbed);
-	}
-	if (untabbed.startsWith("-") && !untabbed.startsWith("---")) {
-		return fg("toolDiffRemoved", untabbed);
-	}
-	return fg("toolDiffContext", untabbed);
+// Keep one highlighted excerpt per card. A hover or pulse redraw must not parse code again.
+const previewCache = new WeakMap<object, {
+	code: string; language: string; palette: Theme["colors"]; lines: string[];
+}>();
+
+function previewCode(tool: any, source: string[]): string[] {
+	const language = getLanguageFromPath(String(tool.args?.path ?? tool.args?.file_path ?? ""));
+	const palette = getActiveTheme()?.colors;
+	if (!palette || !language || !source.length) return source.map(line => fg("mdCodeBlock", line));
+	const code = source.join("\n");
+	const cached = previewCache.get(tool);
+	if (cached && cached.code === code && cached.language === language && cached.palette === palette) return cached.lines;
+	const lines = highlightCode(code, language);
+	previewCache.set(tool, { code, language, palette, lines });
+	return lines;
+}
+
+function styleDiff(tool: any, lines: string[], width: number): string[] {
+	// Pi prefixes each line with a sign and a padded line number. Highlight the new
+	// side together so deleted lines cannot change the syntax of following context.
+	const rows = lines.map(line => line.replace(/\t/g, "  "));
+	const parts = rows.map(line => /^([+ -])( *\d+) (.*)$/.exec(line));
+	const source = parts.flatMap(m => m && m[1] !== "-" ? [m[3]!] : []);
+	const highlighted = previewCode(tool, source);
+	let index = 0;
+	return rows.map((line, i) => {
+		const match = parts[i];
+		const added = line.startsWith("+");
+		const color = added ? "toolDiffAdded" : "toolDiffRemoved";
+		if (!match) return isDiffChangeLine(line) ? fg(color, line) : fg("dim", line);
+		const [, sign, number, code] = match;
+		const gutter = fg("dim", number!) + " ";
+		const syntax = sign === "-" ? undefined : highlighted[index++];
+		if (sign === " ") return gutter + "   " + (syntax ?? fg("toolDiffContext", code!));
+		const text = ` ${sign} ${code}`;
+		const padding = Math.max(0, width - visibleWidth(gutter) - visibleWidth(text));
+		const change = fg(color, text + " ".repeat(padding));
+		const bg = added ? "toolSuccessBg" : "toolErrorBg";
+		return gutter + (getActiveTheme()?.bg?.(bg, change) ?? change);
+	});
 }
 
 function hasFileToolMoreLinesToExpand(toolComp: any): boolean {
@@ -1395,52 +1155,44 @@ function getFileToolViewMode(toolComp: any): "thumbnail" | "expanded" | "collaps
 	return toolComp.__itemExpanded ? "expanded" : "thumbnail";
 }
 
+// Completed cards are immutable until Pi replaces their arguments or result.
+// Cache just the last layout and let it die with the component.
+const fileCards = new WeakMap<object, {
+	args: unknown; result: unknown; width: number; pad: string; mode: string; hovered: boolean;
+	palette?: Theme["colors"]; lines: string[];
+}>();
+
+function fileCard(tool: any, width: number, pad: string): string[] {
+	const { args, result } = tool;
+	const mode = getFileToolViewMode(tool);
+	const hovered = isHovered(tool);
+	const palette = getActiveTheme()?.colors;
+	const cached = fileCards.get(tool);
+	if (!tool.isPartial && cached && cached.args === args && cached.result === result && cached.width === width &&
+		cached.pad === pad && cached.mode === mode && cached.hovered === hovered && cached.palette === palette) {
+		return cached.lines;
+	}
+	const lines = renderStandaloneFileTool(tool, width, pad).map(line => truncateToWidth(line, width, "…"));
+	if (!tool.isPartial && result) fileCards.set(tool, { args, result, width, pad, mode, hovered, palette, lines });
+	return lines;
+}
+
 function renderStandaloneFileTool(toolComp: any, width: number, pad: string): string[] {
 	if (!toolComp.__startedAt) toolComp.__startedAt = Date.now();
-	const activeInTurn = Boolean(toolComp.isPartial) || isToolGroupStillActiveInTurn(toolComp);
-	if (activeInTurn) {
-		markAnimationActive();
-	}
 
 	const toolName = String(toolComp.toolName || "tool");
 	const hovered = isHovered(toolComp);
 	const viewMode = getFileToolViewMode(toolComp);
 	const isExpanded = viewMode === "expanded";
 	const isCollapsed = viewMode === "collapsed";
-	const hasMore = hasFileToolMoreLinesToExpand(toolComp);
-
-	const lines: string[] = [""];
-	const mainLine = formatSingleToolLine(toolComp, width - visibleWidth(pad), {
-		showChevron: true,
-		expanded: !isCollapsed,
-		hovered,
-		pulseFront: activeInTurn,
-	});
-
 	let hint = "";
-	if (!toolComp.isPartial && activeInTurn) {
-		const liveElapsed = formatDuration(Date.now() - toolComp.__startedAt);
-		const nextDots = renderBreathingWave(COLOR_PURPLE, COLOR_CYAN, ["•", "•", "•"]);
-		hint = `  ${breatheText("正在继续执行", COLOR_AMBER, COLOR_CYAN, 3.4)}${liveElapsed ? fg("dim", ` · ${liveElapsed}`) : ""} ${nextDots}`;
-	} else if (!toolComp.isPartial) {
-		if (hovered) {
-			if (isCollapsed) {
-				hint = `  ${rgbFg(COLOR_CYAN, bold("[ ✦ 点击展开变更预览 ]"))}`;
-			} else if (isExpanded) {
-				hint = `  ${rgbFg(COLOR_AMBER, bold("[ ✦ 点击收起为缩略预览 ]"))}`;
-			} else if (hasMore) {
-				hint = `  ${rgbFg(COLOR_CYAN, bold("[ ✦ 点击展开完整内容 ]"))}`;
-			} else {
-				hint = `  ${rgbFg(COLOR_AMBER, bold("[ ✦ 点击折叠收起 ]"))}`;
-			}
-		} else if (isCollapsed) {
-			hint = ` ${fg("dim", "(已折叠 · 点击展开预览)")}`;
-		} else if (isExpanded) {
-			hint = ` ${fg("dim", "(完整视图 · 点击收起为缩略)")}`;
-		}
+	if (hovered && !toolComp.isPartial) {
+		if (isCollapsed) hint = "展开预览";
+		else if (isExpanded) hint = "返回预览";
+		else hint = hasFileToolMoreLinesToExpand(toolComp) ? "展开全部" : "收起";
 	}
-
-	lines.push(`${pad}${mainLine}${hint}`);
+	const mainLine = formatSingleToolLine(toolComp, width - visibleWidth(pad), { expanded: !isCollapsed, hovered, hint });
+	const lines = ["", pad + mainLine];
 
 	// Error state
 	if (toolComp.result?.isError && !toolComp.isPartial) {
@@ -1457,10 +1209,10 @@ function renderStandaloneFileTool(toolComp: any, width: number, pad: string): st
 		return lines;
 	}
 
-	const pipeChar = hovered ? rgbFg(COLOR_CYAN, "│ ") : fg("borderMuted", "│ ");
-	const cornerChar = hovered ? rgbFg(COLOR_CYAN, "╰─") : fg("borderMuted", "╰─");
+	const pipeChar = fg(hovered ? "accent" : "borderMuted", "│ ");
+	const cornerChar = fg(hovered ? "accent" : "borderMuted", "└─");
 	const bodyPrefix = `${pad}  ${pipeChar}`;
-	const innerWidth = Math.max(12, width - visibleWidth(bodyPrefix));
+	const innerWidth = Math.max(1, width - visibleWidth(bodyPrefix));
 
 	// 1. `edit` tool: compact thumbnail diff vs full diff
 	if (toolName === "edit") {
@@ -1471,21 +1223,13 @@ function renderStandaloneFileTool(toolComp: any, width: number, pad: string): st
 
 		if (isExpanded) {
 			const shown = rawDiffLines.slice(0, EDIT_EXPANDED_MAX_LINES);
-			for (const dLine of shown) {
-				const styled = styleSingleDiffLine(dLine);
+			for (const styled of styleDiff(toolComp, shown, innerWidth)) {
 				for (const w of wrapTextWithAnsi(styled, innerWidth)) {
 					lines.push(`${bodyPrefix}${w}`);
 				}
 			}
 			if (rawDiffLines.length > EDIT_EXPANDED_MAX_LINES) {
-				lines.push(
-					`${pad}  ${cornerChar} ${fg("dim", `⋯ 省略剩余 ${rawDiffLines.length - EDIT_EXPANDED_MAX_LINES} 行 · 点击收起为缩略视图`)}`,
-				);
-			} else {
-				const collapseHint = hovered
-					? rgbFg(COLOR_AMBER, bold("▲ 点击收起为缩略预览"))
-					: fg("dim", "▲ 点击收起为缩略预览");
-				lines.push(`${pad}  ${cornerChar} ${collapseHint}`);
+				lines.push(`${pad}  ${cornerChar} ${fg("dim", `省略 ${rawDiffLines.length - EDIT_EXPANDED_MAX_LINES} 行`)}`);
 			}
 			return lines;
 		}
@@ -1494,31 +1238,20 @@ function renderStandaloneFileTool(toolComp: any, width: number, pad: string): st
 		const { previewLines, hiddenCount } = buildCondensedDiffThumbnail(rawDiffLines, EDIT_THUMBNAIL_MAX_LINES);
 		const extraContextLines = Math.max(0, rawDiffLines.length - previewLines.length);
 
-		for (const dLine of previewLines) {
-			const styled = styleSingleDiffLine(dLine);
+		for (const styled of styleDiff(toolComp, previewLines, innerWidth)) {
 			lines.push(`${bodyPrefix}${truncateToWidth(styled, innerWidth, "…")}`);
 		}
 
-		if (hiddenCount > 0) {
-			const stats = getEditDiffStats(toolComp);
-			const footerText = hovered
-				? rgbFg(
-						COLOR_CYAN,
-						bold(`✦ 还有 ${hiddenCount} 行变更未显示 (共 +${stats.added} / -${stats.removed}) · 点击展开完整 Diff`),
-					)
-				: `${fg("dim", `⋯ 还有 ${hiddenCount} 行变更`)} ${fg("dim", `(点击展开完整 Diff)`)}`;
-			lines.push(`${pad}  ${cornerChar} ${footerText}`);
-		} else if (extraContextLines > 0 && hovered) {
-			lines.push(
-				`${pad}  ${cornerChar} ${rgbFg(COLOR_CYAN, `✦ 点击展开含完整上下文的 Diff (共 ${rawDiffLines.length} 行)`)}`,
-			);
+		if (hiddenCount || extraContextLines) {
+			const more = hiddenCount ? `还有 ${hiddenCount} 行变更` : `还有 ${extraContextLines} 行上下文`;
+			lines.push(`${pad}  ${cornerChar} ${fg("muted", more)}`);
 		}
 		return lines;
 	}
 
 	// 2. `write` tool: compact file head preview vs full content
 	if (toolName === "write") {
-		const rawContent = typeof toolComp.args?.content === "string" ? toolComp.args.content.replace(/\r\n/g, "\n") : "";
+		const rawContent: string = typeof toolComp.args?.content === "string" ? toolComp.args.content.replace(/\r\n/g, "\n") : "";
 		if (!rawContent) {
 			return lines;
 		}
@@ -1526,41 +1259,18 @@ function renderStandaloneFileTool(toolComp: any, width: number, pad: string): st
 		const totalLines = contentLines.length;
 		const lineNumWidth = Math.max(2, String(Math.min(totalLines, WRITE_EXPANDED_MAX_LINES)).length);
 
-		if (isExpanded) {
-			const shown = contentLines.slice(0, WRITE_EXPANDED_MAX_LINES);
-			for (let i = 0; i < shown.length; i++) {
-				const num = String(i + 1).padStart(lineNumWidth, " ");
-				const code = shown[i]!.replace(/\t/g, "  ");
-				const styled = `${fg("dim", num)}  ${fg("toolDiffAdded", code)}`;
-				for (const w of wrapTextWithAnsi(styled, innerWidth)) {
-					lines.push(`${bodyPrefix}${w}`);
-				}
-			}
-			const remaining = totalLines - shown.length;
-			const footer =
-				remaining > 0
-					? `${fg("dim", `⋯ 还有 ${remaining} 行内容 · 点击收起为缩略预览`)}`
-					: hovered
-						? rgbFg(COLOR_AMBER, bold("▲ 点击收起为缩略预览"))
-						: fg("dim", "▲ 点击收起为缩略预览");
-			lines.push(`${pad}  ${cornerChar} ${footer}`);
-			return lines;
-		}
-
-		// Thumbnail mode (default): first 6 lines
-		const shown = contentLines.slice(0, WRITE_THUMBNAIL_MAX_LINES);
-		for (let i = 0; i < shown.length; i++) {
+		const limit = isExpanded ? WRITE_EXPANDED_MAX_LINES : WRITE_THUMBNAIL_MAX_LINES;
+		const shown = contentLines.slice(0, limit).map(line => line.replace(/\t/g, "  "));
+		const highlighted = previewCode(toolComp, shown);
+		for (const [i, code] of highlighted.entries()) {
 			const num = String(i + 1).padStart(lineNumWidth, " ");
-			const code = shown[i]!.replace(/\t/g, "  ");
-			const styled = `${fg("dim", `+${num}`)} ${fg("toolDiffAdded", code)}`;
-			lines.push(`${bodyPrefix}${truncateToWidth(styled, innerWidth, "…")}`);
+			const styled = fg("dim", num) + fg("toolDiffAdded", "  + ") + code;
+			const display = isExpanded ? wrapTextWithAnsi(styled, innerWidth) : [truncateToWidth(styled, innerWidth, "…")];
+			for (const line of display) lines.push(bodyPrefix + line);
 		}
 		const remaining = totalLines - shown.length;
 		if (remaining > 0) {
-			const footerText = hovered
-				? rgbFg(COLOR_CYAN, bold(`✦ 还有 ${remaining} 行内容 (共 ${totalLines} 行) · 点击展开完整文件`))
-				: `${fg("dim", `⋯ 还有 ${remaining} 行内容`)} ${fg("dim", `(共 ${totalLines} 行 · 点击展开)`)}`;
-			lines.push(`${pad}  ${cornerChar} ${footerText}`);
+			lines.push(`${pad}  ${cornerChar} ${fg("muted", `${isExpanded ? "省略" : "还有"} ${remaining} 行`)}`);
 		}
 		return lines;
 	}
@@ -1573,19 +1283,13 @@ function renderStandaloneFileTool(toolComp: any, width: number, pad: string): st
 			const op = fileOps[i]!;
 			const isLastOp = i === maxOps - 1 && (!isExpanded || fileOps.length <= maxOps);
 			const prefix = isLastOp && !isExpanded && fileOps.length <= maxOps ? `${pad}  ${cornerChar} ` : bodyPrefix;
-			const icon = op.type === "edit" ? fg("warning", "✏️ ") : fg("success", "📝");
-			const label = fg("toolTitle", bold(op.type));
-			const p = op.path ? fg("accent", bold(shortenPath(op.path))) : fg("muted", "(file)");
-			const st =
-				op.status === "error"
-					? ` · ${fg("error", "failed")}`
-					: op.status === "running"
-						? ` · ${breatheText("running", COLOR_AMBER, COLOR_CYAN, 3.6)}`
-						: ` · ${fg("toolDiffAdded", op.type === "edit" ? "updated" : "written")}`;
-			lines.push(`${prefix}${icon} ${label} ${p}${st}`);
+			const label = fg("muted", op.type);
+			const path = op.path ? shortenPath(op.path) : "(file)";
+			const state = op.status === "error" ? fg("error", "✗ ") : op.status === "running" ? fg("accent", "◉ ") : "";
+			lines.push(`${prefix}${state}${label}  ${path}`);
 		}
 		if (!isExpanded && fileOps.length > maxOps) {
-			lines.push(`${pad}  ${cornerChar} ${fg("dim", `⋯ 还有 ${fileOps.length - maxOps} 个文件变更 (点击展开)`)}`);
+			lines.push(`${pad}  ${cornerChar} ${fg("muted", `还有 ${fileOps.length - maxOps} 个文件`)}`);
 		} else if (isExpanded) {
 			lines.push(...renderToolExpandedDetails(toolComp, width, bodyPrefix));
 		}
@@ -1612,27 +1316,6 @@ function renderToolExpandedDetails(toolComp: any, width: number, indentPrefix: s
 		}
 	}
 
-	if (toolName === "edit" && result?.details?.diff) {
-		const diffLines: string[] = String(result.details.diff).split("\n");
-		const maxLines = 60;
-		for (const dLine of diffLines.slice(0, maxLines)) {
-			let styled: string;
-			if (dLine.startsWith("+") && !dLine.startsWith("+++")) {
-				styled = fg("toolDiffAdded", dLine);
-			} else if (dLine.startsWith("-") && !dLine.startsWith("---")) {
-				styled = fg("toolDiffRemoved", dLine);
-			} else {
-				styled = fg("toolDiffContext", dLine);
-			}
-			for (const w of wrapTextWithAnsi(styled, innerWidth)) {
-				lines.push(`${indentPrefix}${w}`);
-			}
-		}
-		if (diffLines.length > maxLines) {
-			lines.push(`${indentPrefix}${fg("dim", `… (${diffLines.length - maxLines} more diff lines)`)}`);
-		}
-		return lines;
-	}
 
 	const textOut = extractText(result).trim();
 	if (!textOut) {
@@ -1654,6 +1337,61 @@ function renderToolExpandedDetails(toolComp: any, width: number, indentPrefix: s
 		lines.push(`${indentPrefix}${fg("dim", `… (${outLines.length - maxLines} more lines)`)}`);
 	}
 	return lines;
+}
+
+function elapsedLabel(ms?: number): string {
+	if (ms === undefined) return "";
+	const seconds = Math.max(0, Math.floor(ms / 1000));
+	return seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+}
+
+// Keep one row per child while running. Task names stay in dispatch order, even
+// when a later worker finishes first or a queued worker takes its slot.
+function renderSubagents(tool: any, details: SubagentDetails, width: number, pad: string): string[] {
+	const { results, mode } = details;
+	const live = tool.isPartial;
+	const expanded = Boolean(tool.__itemExpanded);
+	const showRows = live ? !tool.__hideProgress : expanded;
+	const hovered = isHovered(tool);
+	const now = Date.now();
+	const room = Math.max(1, width - pad.length);
+	const clean = (s = "") => stripVTControlCharacters(s.slice(0, 512)).replace(/\s+/g, " ").trim();
+	const done = results.filter(r => r.exitCode !== -1);
+	const failed = done.filter(r => r.exitCode !== 0 || r.stopReason === "error" || r.stopReason === "aborted");
+	const total = mode === "chain" ? (tool.args?.chain?.length ?? results.length) : results.length;
+	const title = mode === "parallel" ? "并行" : mode === "chain" ? "串行" : clean(results[0]!.agent);
+	const count = mode === "single" ? "" : ` ${done.length}/${total}`;
+	const status = live ? pulse("◉ ") : "";
+	const errors = failed.length ? fg("error", ` · ${failed.length} 失败`) : "";
+	const name = fg(live || hovered ? "accent" : "muted", title + count);
+	const summary = mode === "single" ? clean(results[0]!.task) : [...new Set(results.map(r => clean(r.agent)))].join(" · ");
+	const task = !live && !expanded ? fg("muted", "  " + summary) : "";
+	const header = `${disclosure(showRows, hovered)} ${status}${name}${errors}${task}`;
+	const duration = live ? elapsedLabel(now - tool.__startedAt) : formatDuration(tool.result.durationMs);
+	const lines = ["", pad + summaryRow(room, header, fg("muted", duration), hovered ? showRows ? "收起" : "展开" : "")];
+	const children = showRows ? results : failed;
+	const agentWidth = Math.min(12, Math.floor(room / 4), Math.max(0, ...children.map(r => visibleWidth(clean(r.agent)))));
+	for (const r of children) {
+		const pending = r.exitCode === -1;
+		const error = failed.includes(r);
+		const queued = pending && r.startedAt === undefined;
+		const icon = error ? fg("error", "✗") : pending ? queued ? fg("dim", "○") : fg("accent", "◉") : fg("muted", "✓");
+		const agent = truncateToWidth(clean(r.agent), agentWidth, "…");
+		const label = agent + " ".repeat(Math.max(0, agentWidth - visibleWidth(agent)));
+		const lead = `  ${icon} ${fg("text", label)}  `;
+		const elapsed = pending && r.startedAt !== undefined ? elapsedLabel(now - r.startedAt) : formatDuration(r.durationMs);
+		const activity = pending ? clean(r.activity ?? (queued ? "排队中" : "运行中")) : "";
+		const reason = error ? clean((r.errorMessage || r.stderr || "执行失败").split("\n")[0]!) : "";
+		const description = error ? fg("error", reason) : fg("muted", clean(r.task));
+		const space = room - visibleWidth(lead) - visibleWidth(elapsed) - 2;
+		const state = activity ? fg(queued ? "dim" : "accent", truncateToWidth(activity, Math.max(6, Math.floor(space / 2)), "…")) : "";
+		const compact = !!state && space < visibleWidth(state) + 8;
+		const body = compact ? state : description;
+		const tail = [!compact && state, fg("dim", elapsed)].filter(Boolean).join("  ");
+		lines.push(pad + summaryRow(room, lead + body, tail));
+	}
+	if (expanded && !live) lines.push(...renderToolExpandedDetails(tool, width, pad + fg("borderMuted", "  │ ")));
+	return lines.map(line => truncateToWidth(line, width, "…"));
 }
 
 function installGroupedToolRenderer(): void {
@@ -1684,20 +1422,17 @@ function installGroupedToolRenderer(): void {
 	};
 
 	containerProto.render = function (width: number) {
-		if (
-			!(this instanceof ToolExecutionComponent) &&
-			!(this instanceof AssistantMessageComponent) &&
-			Array.isArray(this.children)
-		) {
-			for (const child of this.children) {
-				if (child instanceof ToolExecutionComponent || child instanceof AssistantMessageComponent) {
-					componentParents.set(child, this);
-				}
-			}
+		if (!compactToolsEnabled || this instanceof ToolExecutionComponent || this instanceof AssistantMessageComponent ||
+			!this.children.some((child: Component) => child instanceof ToolExecutionComponent)) {
+			return origContainerRender.call(this, width);
 		}
-		return origContainerRender.call(this, width);
+		renderingGroups.set(this, indexToolGroups(this));
+		try {
+			return origContainerRender.call(this, width);
+		} finally {
+			renderingGroups.delete(this);
+		}
 	};
-
 	containerProto.handleMouse = function (event: TuiMouseEvent) {
 		const st = getGlobalState();
 		if (event.type === "move") {
@@ -1770,10 +1505,8 @@ function installGroupedToolRenderer(): void {
 		this.__itemExpanded = expanded;
 		if (wasInChat) {
 			this.__fileViewMode = expanded ? "expanded" : "thumbnail";
-			const group = getConsecutiveToolGroup(this);
-			if (group[0]) {
-				group[0].__groupExpanded = expanded;
-			}
+			// Pi broadcasts Ctrl+O to every tool, including the group leader.
+			this.__groupExpanded = expanded;
 		}
 		return origToolSetExpanded.call(this, expanded);
 	};
@@ -1797,206 +1530,76 @@ function installGroupedToolRenderer(): void {
 		// Standalone file modification card (edit / write / codemode with file edits):
 		// Never buried in a consecutive command group; shows a balanced compact diff/content thumbnail by default!
 		if (isFileModificationTool(this)) {
-			return renderStandaloneFileTool(this, width, pad);
+			return fileCard(this, width, pad);
+		}
+		if (this.toolName === "subagent" && this.result?.details?.results?.length) {
+			return renderSubagents(this, this.result.details, width, pad);
 		}
 
-		const group = getConsecutiveToolGroup(this);
+		const { group, index: myIndex } = getToolPosition(this);
 		const total = group.length;
-		const myIndex = group.indexOf(this);
 		const hovered = isHovered(this);
 		const hoverRow = getGlobalState().hoverSubRow;
 
-		// Case 1: Single tool execution (total === 1)
-		if (total <= 1) {
-			if (!this.__startedAt) this.__startedAt = Date.now();
-			const activeInTurn = Boolean(this.isPartial) || isToolGroupStillActiveInTurn(this);
-			if (activeInTurn) {
-				markAnimationActive();
-			}
-
-			const isExpanded = Boolean(this.__itemExpanded);
-			const lines: string[] = [""];
-			const mainLine = formatSingleToolLine(this, width - visibleWidth(pad), {
-				showChevron: true,
-				expanded: isExpanded,
-				hovered,
-				pulseFront: activeInTurn,
-			});
-
-			let hint = "";
-			if (!this.isPartial && activeInTurn) {
-				const liveElapsed = formatDuration(Date.now() - this.__startedAt);
-				const nextDots = renderBreathingWave(COLOR_PURPLE, COLOR_CYAN, ["•", "•", "•"]);
-				hint = `  ${breatheText("正在继续执行", COLOR_AMBER, COLOR_CYAN, 3.4)}${liveElapsed ? fg("dim", ` · ${liveElapsed}`) : ""} ${nextDots}`;
-			} else if (!this.isPartial) {
-				if (hovered) {
-					hint = isExpanded
-						? `  ${rgbFg(COLOR_AMBER, bold("[ ✦ 点击收起 ]"))}`
-						: `  ${rgbFg(COLOR_CYAN, bold("[ ✦ 点击展开输出 ]"))}`;
-				} else if (!isExpanded) {
-					hint = ` ${fg("dim", "(点击展开)")}`;
-				}
-			}
-
-			lines.push(`${pad}${mainLine}${hint}`);
-
-			if (isExpanded) {
-				const pipeColor = hovered ? rgbFg(COLOR_CYAN, "│ ") : fg("borderMuted", "│ ");
-				const detailPrefix = `${pad}  ${pipeColor}`;
-				lines.push(...renderToolExpandedDetails(this, width, detailPrefix));
-			} else if (this.result?.isError && !this.isPartial) {
-				const detailPrefix = `${pad}  ${fg("borderMuted", "└─ ")}`;
-				const firstErr = extractText(this.result).trim().split("\n")[0];
-				if (firstErr) {
-					lines.push(`${detailPrefix}${fg("error", truncateToWidth(firstErr, width - 8, "…"))}`);
-				}
-			}
-			return lines;
-		}
-
-		// Case 2: Part of a consecutive multi-tool group (total >= 2)
-		const leader = group[0];
-		if (!leader.__groupStartedAt) {
-			leader.__groupStartedAt = leader.__startedAt || Date.now();
-		}
-		const groupExpanded = Boolean(leader.__groupExpanded);
-		const breakdown = summarizeGroupCounts(group);
-		const runningTools = group.filter((t) => !t.result || t.isPartial);
-		const isGroupRunning = runningTools.length > 0;
-		const isGroupActive = isGroupRunning || isToolGroupStillActiveInTurn(group[total - 1]);
-		const doneCount = total - runningTools.length;
-		const errorCount = group.filter((t) => t.result && !t.isPartial && t.result.isError).length;
-		const totalDurationMs = isGroupActive
-			? Date.now() - leader.__groupStartedAt
-			: group.reduce((acc, t) => acc + (!t.isPartial && t.result?.durationMs ? t.result.durationMs : 0), 0);
-		const totalDurStr = formatDuration(totalDurationMs);
-
-		if (isGroupActive) {
-			markAnimationActive();
-		}
-
-		// Subcase 2A: Group is COLLAPSED -> earlier tools take 0 lines; only the last tool renders the group card!
-		if (!groupExpanded) {
-			if (myIndex < total - 1) {
-				return [];
-			}
-
-			const lines: string[] = [""];
-			if (isGroupActive) {
-				const activeTool = runningTools[runningTools.length - 1] ?? this;
-				const stepNum = isGroupRunning ? Math.min(total, doneCount + 1) : total;
-				const chevron = hovered ? rgbFg(COLOR_CYAN, bold("▶")) : fg("borderMuted", "▸");
-				const wave = renderBreathingWave(COLOR_AMBER, COLOR_CYAN, ["▰", "▰", "▰"]);
-				const orb = renderBreathingOrb(COLOR_AMBER, COLOR_CYAN);
-				const titleText = breatheText(
-					isGroupRunning ? `正在执行命令 (${stepNum}/${total}` : `正在连续执行命令 (已完成 ${total} 步`,
-					COLOR_AMBER,
-					COLOR_CYAN,
-					3.4,
-					0,
-				);
-				const durBadge = totalDurStr ? ` · ${totalDurStr}` : "";
-				const hoverBadge = hovered
-					? `  ${rgbFg(COLOR_CYAN, bold("[ ✦ 点击展开实时历史 ]"))}`
-					: ` ${fg("dim", "(点击展开历史)")}`;
-
-				const header =
-					`${pad}${chevron} ${wave} ${orb} ` +
-					`${bold(titleText)} ` +
-					`${fg("muted", `· ${breakdown}${durBadge}`)}${bold(rgbFg(COLOR_CYAN, ")"))}` +
-					hoverBadge;
-
-				const branch = hovered ? rgbFg(COLOR_CYAN, "  ╰─▶ ") : fg("borderMuted", "  └─ ");
-				const activeSummary = formatSingleToolLine(activeTool, width - visibleWidth(pad) - 24, {
-					showChevron: false,
-					hovered,
-				});
-				const trailingPulse = isGroupRunning
-					? ""
-					: `  ${renderBreathingOrb(COLOR_PURPLE, COLOR_CYAN)} ${breatheText("准备下一步", COLOR_PURPLE, COLOR_CYAN, 3.6)} ${renderBreathingWave(COLOR_PURPLE, COLOR_CYAN, ["•", "•", "•"])}`;
-				const activeLine = `${pad}${branch}${activeSummary}${trailingPulse}`;
-				lines.push(header, activeLine);
-			} else {
-				const chevron = hovered ? rgbFg(COLOR_CYAN, bold("▶")) : fg("borderMuted", "▸");
-				const statusIcon = errorCount > 0 ? fg("error", "✗") : fg("success", "⚡");
-				const errBadge = errorCount > 0 ? ` ${fg("error", `· ${errorCount} 失败`)}` : "";
-				const durBadge = totalDurStr ? ` ${fg("dim", `· ${totalDurStr}`)}` : "";
-				const titleColored = hovered
-					? rgbFg(COLOR_CYAN, bold(`已连续执行 ${total} 个命令`))
-					: fg("toolTitle", bold(`已连续执行 ${total} 个命令`));
-				const hoverBadge = hovered
-					? `  ${rgbFg(COLOR_CYAN, bold(`[ ✦ 点击展开全部 ${total} 步历史 ]`))}`
-					: ` ${fg("dim", "(点击展开历史)")}`;
-
-				const header =
-					`${pad}${chevron} ${statusIcon} ` +
-					`${titleColored} ` +
-					`${fg("muted", `(${breakdown}${durBadge}${errBadge})`)}` +
-					hoverBadge;
-
-				const branch = hovered ? rgbFg(COLOR_CYAN, "  ╰─▶ ") : fg("borderMuted", "  └─ ");
-				const latestLine =
-					`${pad}${branch}${fg("dim", "最新:")} ` +
-					formatSingleToolLine(this, width - visibleWidth(pad) - 11, {
-						showChevron: false,
-						hovered,
-					});
-				lines.push(header, latestLine);
-			}
-			return lines;
-		}
-
-		// Subcase 2B: Group is EXPANDED -> leader renders group header + step 1; each subsequent tool renders step i+1
+		const room = Math.max(1, width - visibleWidth(pad));
 		const lines: string[] = [];
-		const headerHovered = myIndex === 0 && hovered && hoverRow <= 1;
-		const stepHovered = myIndex === 0 ? hovered && hoverRow >= 2 : hovered;
-
-		if (myIndex === 0) {
-			lines.push("");
-			const chevron = headerHovered ? rgbFg(COLOR_AMBER, bold("▼")) : fg("accent", "▾");
-			const statusIcon = isGroupActive
-				? `${renderBreathingWave(COLOR_AMBER, COLOR_CYAN, ["▰", "▰", "▰"])} ${renderBreathingOrb(COLOR_AMBER, COLOR_CYAN)}`
-				: errorCount > 0
-					? fg("error", "✗")
-					: fg("success", "⚡");
-			const durBadge = totalDurStr ? ` · ${totalDurStr}` : "";
-			const titleColored = headerHovered
-				? rgbFg(COLOR_AMBER, bold(`命令调用历史 (共 ${total} 步: ${breakdown}${durBadge})`))
-				: fg("toolTitle", bold(`命令调用历史 (共 ${total} 步: ${breakdown}${durBadge})`));
-			const badge = headerHovered
-				? `  ${rgbFg(COLOR_AMBER, bold("[ ✦ 点击此处收起历史 ]"))}`
-				: ` ${fg("dim", "(点击此处收起)")}`;
-
-			lines.push(`${pad}${chevron} ${statusIcon} ${titleColored}${badge}`);
-		}
-
-		const isLast = myIndex === total - 1;
-		const branch = stepHovered
-			? rgbFg(COLOR_CYAN, isLast ? "  ╰─▶ " : "  ├─▶ ")
-			: fg("borderMuted", isLast ? "  └─ " : "  ├─ ");
-		const stepLabel = stepHovered ? rgbFg(COLOR_CYAN, bold(`${myIndex + 1}. `)) : fg("dim", `${myIndex + 1}. `);
+		const clip = () => lines.map(line => truncateToWidth(line, width, "…"));
+		const addError = (tool: any) => {
+			const message = extractText(tool.result).trim().split("\n")[0];
+			if (message) lines.push(`${pad}  ${fg("borderMuted", "└─")} ${fg("error", message)}`);
+		};
 		const itemExpanded = Boolean(this.__itemExpanded);
-		const itemLine = formatSingleToolLine(this, width - visibleWidth(pad) - 10, {
-			showChevron: true,
-			expanded: itemExpanded,
-			hovered: stepHovered,
-		});
-		const stepHoverHint = stepHovered
-			? itemExpanded
-				? `  ${rgbFg(COLOR_AMBER, bold("[ ✦ 点击收起详情 ]"))}`
-				: `  ${rgbFg(COLOR_CYAN, bold("[ ✦ 点击查看详情 ]"))}`
-			: "";
-
-		lines.push(`${pad}${branch}${stepLabel}${itemLine}${stepHoverHint}`);
-
-		if (itemExpanded) {
-			const pipe = isLast ? "        " : `${fg("borderMuted", "  │  ")}   `;
-			const innerBar = stepHovered ? rgbFg(COLOR_CYAN, "│ ") : fg("borderMuted", "│ ");
-			const detailPrefix = `${pad}${pipe}${innerBar}`;
-			lines.push(...renderToolExpandedDetails(this, width, detailPrefix));
+		if (total <= 1) {
+			lines.push("", pad + formatSingleToolLine(this, room, {
+				expanded: itemExpanded, hovered, hint: itemExpanded ? "收起" : "展开输出",
+			}));
+			if (itemExpanded) {
+				const prefix = `${pad}  ${fg(hovered ? "accent" : "borderMuted", "│ ")}`;
+				lines.push(...renderToolExpandedDetails(this, width, prefix));
+			} else if (this.result?.isError && !this.isPartial) addError(this);
+			return clip();
 		}
 
-		return lines;
+		// The last tool owns a collapsed group. Only the first owns the expanded header.
+		const leader = group[0];
+		const expanded = Boolean(leader.__groupExpanded);
+		if (!expanded && myIndex < total - 1) return [];
+		const headerHovered = hovered && (!expanded || (myIndex === 0 && hoverRow <= 1));
+		if (!expanded || myIndex === 0) {
+			const pending = group.filter(t => !t.result || t.isPartial);
+			const errors = group.filter(t => t.result?.isError && !t.isPartial);
+			const active = pending.at(-1);
+			const elapsed = active
+				? Date.now() - (leader.__startedAt ?? active.__startedAt ?? Date.now())
+				: group.reduce((sum, t) => sum + (t.result?.durationMs ?? 0), 0);
+			const error = errors.length ? fg("error", `✗ ${errors.length} 失败  `) : "";
+			const status = active ? pulse("◉ ") + fg("accent", `执行中 · ${total - pending.length} 步已完成`) : "";
+			const summary = fg(headerHovered ? "accent" : "muted", summarizeGroupCounts(group));
+			const title = `${disclosure(expanded, headerHovered)} ${error}${status || summary}`;
+			const hint = headerHovered ? (expanded ? "收起" : "展开历史") : "";
+			lines.push("", pad + summaryRow(room, title, fg("muted", formatDuration(elapsed)), hint));
+			if (!expanded) {
+				if (active) {
+					const branch = fg("borderMuted", "  └─ ");
+					lines.push(pad + branch + formatSingleToolLine(active, room - visibleWidth(branch), { nested: true }));
+				}
+				if (errors.length) addError(errors[errors.length - 1]);
+				return clip();
+			}
+		}
+
+		const stepHovered = hovered && !headerHovered;
+		const last = myIndex === total - 1;
+		const branch = fg(stepHovered ? "accent" : "borderMuted", last ? "  └─ " : "  ├─ ");
+		const item = formatSingleToolLine(this, room - visibleWidth(branch), {
+			nested: true, expanded: itemExpanded, hovered: stepHovered, hint: itemExpanded ? "收起" : "展开输出",
+		});
+		lines.push(pad + branch + item);
+		if (itemExpanded) {
+			const prefix = pad + fg("borderMuted", last ? "       │ " : "  │    │ ");
+			lines.push(...renderToolExpandedDetails(this, width, prefix));
+		}
+		return clip();
 	};
 
 	toolProto.handleMouse = function (event: TuiMouseEvent) {
@@ -2014,6 +1617,11 @@ function installGroupedToolRenderer(): void {
 			return undefined;
 		}
 
+		if (this.toolName === "subagent" && this.isPartial) {
+			this.__hideProgress = !this.__hideProgress;
+			return { handled: true, render: true };
+		}
+
 		if (isFileModificationTool(this)) {
 			const currentMode = getFileToolViewMode(this);
 			const hasMore = hasFileToolMoreLinesToExpand(this);
@@ -2029,7 +1637,7 @@ function installGroupedToolRenderer(): void {
 			return { handled: true, render: true };
 		}
 
-		const group = getConsecutiveToolGroup(this);
+		const { group, index: myIndex } = getToolPosition(this);
 		const total = group.length;
 
 		if (total <= 1) {
@@ -2039,7 +1647,6 @@ function installGroupedToolRenderer(): void {
 		}
 
 		const leader = group[0];
-		const myIndex = group.indexOf(this);
 
 		if (!leader.__groupExpanded) {
 			leader.__groupExpanded = true;
@@ -2060,7 +1667,7 @@ function installGroupedToolRenderer(): void {
 }
 
 // ============================================================================
-// 4. Arrow Prompt Editor (`❯ `) with Paste/Input Zoom & Breathing Border
+// 4. Prompt editor, focus transitions and paste folding
 // ============================================================================
 const PASTE_COLLAPSE_MIN_LINES = 5;
 const PASTE_COLLAPSE_MIN_CHARS = 400;
@@ -2264,22 +1871,32 @@ class ArrowPromptEditor extends CustomEditor {
 		super.insertTextAtCursor(text);
 	}
 
-	private getPromptPrefix(hovered: boolean, busy: boolean): string {
+	private getPromptPrefix(): string {
 		const thm = this.getAppTheme();
 		const text = this.getText();
-		if (text.startsWith("!")) {
-			return hovered ? rgbFg(COLOR_AMBER, bold("✦❯")) : thm.bold(thm.fg("bashMode", "❯ "));
+		const color = text.startsWith("!") ? "bashMode" : text.startsWith("/") ? "warning" : "accent";
+		return thm.bold(thm.fg(color, "❯ "));
+	}
+
+	private focus = 0;
+	private focusTime = 0;
+	private focusFrame?: ReturnType<typeof setTimeout>;
+
+	private updateFocus(hovered: boolean): number {
+		const target = hovered ? 1 : 0;
+		const now = performance.now();
+		const step = reduceMotion ? 1 : Math.min(1, (this.focusTime ? now - this.focusTime : 16) / 160);
+		this.focus += Math.sign(target - this.focus) * Math.min(step, Math.abs(target - this.focus));
+		this.focusTime = this.focus === target ? 0 : now;
+		if (this.focusTime && !this.focusFrame) {
+			this.focusFrame = setTimeout(() => {
+				this.focusFrame = undefined;
+				const st = getGlobalState();
+				if (st.activeEditor === this) st.tui?.requestRender();
+			}, 16);
+			this.focusFrame.unref?.();
 		}
-		if (text.startsWith("/")) {
-			return hovered ? rgbFg(COLOR_AMBER, bold("✦❯")) : thm.bold(thm.fg("warning", "❯ "));
-		}
-		if (busy) {
-			return bold(breatheText("❯ ", COLOR_PURPLE, COLOR_CYAN, 3.2, 0));
-		}
-		if (hovered) {
-			return rgbFg(COLOR_CYAN, bold("✦❯"));
-		}
-		return thm.bold(thm.fg("accent", "❯ "));
+		return this.focus * this.focus * (3 - 2 * this.focus);
 	}
 
 	override renderTopBorder(width: number, hiddenLineCount: number): string {
@@ -2290,20 +1907,14 @@ class ArrowPromptEditor extends CustomEditor {
 
 		const st = getGlobalState();
 		const borderHovered = isHovered(this) && st.hoverSubRow === 0;
-		let badge = "";
-
-		if (this.hasCollapsedPasteMarkers()) {
-			const stats = this.getCollapsedPasteStats();
-			const info = stats.totalLines > 1 ? `${stats.totalLines} 行` : `${stats.totalChars} 字符`;
-			badge = borderHovered
-				? ` ${rgbFg(COLOR_CYAN, bold(`[ ✦ 点击展开粘贴内容 (${info} · Ctrl+Alt+F) ]`))} `
-				: ` ${rgbFg(COLOR_CYAN, `▸ 展开粘贴 (${info})`)} ${fg("dim", "[点击 / Ctrl+Alt+F]")} `;
-		} else {
-			const lineCount: number = (this as any).state?.lines?.length ?? 1;
-			badge = borderHovered
-				? ` ${rgbFg(COLOR_AMBER, bold(`[ ✦ 点击折叠输入 (${lineCount} 行 · Ctrl+Alt+F) ]`))} `
-				: ` ${rgbFg(COLOR_AMBER, `▾ 折叠输入 (${lineCount} 行)`)} ${fg("dim", "[点击 / Ctrl+Alt+F]")} `;
-		}
+		const collapsed = this.hasCollapsedPasteMarkers();
+		const stats = this.getCollapsedPasteStats();
+		const info = collapsed
+			? stats.totalLines > 1 ? `${stats.totalLines} 行` : `${stats.totalChars} 字符`
+			: `${(this as any).state?.lines?.length ?? 1} 行`;
+		const action = collapsed ? "展开粘贴" : "折叠输入";
+		const shortcut = borderHovered && width >= 48 ? " · Ctrl+Alt+F" : "";
+		const badge = ` ${disclosure(!collapsed, borderHovered)} ${fg(borderHovered ? "accent" : "muted", action + " " + info + shortcut)} `;
 
 		const tail = this.borderColor("──");
 		const rightSegment = `${badge}${tail}`;
@@ -2325,35 +1936,33 @@ class ArrowPromptEditor extends CustomEditor {
 
 		const st = getGlobalState();
 		const hovered = isHovered(this);
-		const busy = st.agentBusy || Date.now() - st.lastActiveRenderAt < 450;
-
-		const savedBorderColor = this.borderColor;
-		if (busy) {
-			const c = lerpRgb(COLOR_MUTED_BORDER, COLOR_PURPLE, breathePhase(3.2, 0));
-			this.borderColor = (s: string) => rgbFg(c, s);
-		} else if (hovered) {
-			this.borderColor = (s: string) => rgbFg(COLOR_BLUE, s);
-		}
-
-		const innerWidth = width - PROMPT_PREFIX_WIDTH;
-		const lines = super.render(innerWidth);
-		this.borderColor = savedBorderColor;
-
-		if (lines.length < 2) return lines;
-
 		const thm = this.getAppTheme();
+		setActiveTheme(thm);
+		st.lastFrameAt = Date.now();
+		const focus = this.updateFocus(hovered);
+		const savedBorderColor = this.borderColor;
+		// Pi normally colors the whole border by reasoning level. The footer already
+		// shows that level, so reserve the border's accent for pointer focus.
+		const border = (s: string) => {
+			const resting = thm.fg("border", s);
+			return focus ? tint(resting, thm.fg("accent", s), focus) : resting;
+		};
+		const innerWidth = width - PROMPT_PREFIX_WIDTH;
+		let lines: string[];
+		this.borderColor = border;
+		try {
+			lines = super.render(innerWidth);
+		} finally {
+			this.borderColor = savedBorderColor;
+		}
+		if (lines.length < 2) return lines;
 		const visibleLineCount: number = (this as any).renderedVisibleLineCount ?? Math.max(1, lines.length - 2);
 		const bottomBorderIdx = Math.min(lines.length - 1, visibleLineCount + 1);
-
-		const activeBorderFn = busy
-			? (s: string) => rgbFg(lerpRgb(COLOR_MUTED_BORDER, COLOR_PURPLE, breathePhase(3.2, 0)), s)
-			: hovered
-				? (s: string) => rgbFg(COLOR_BLUE, s)
-				: this.borderColor;
-
-		const borderPrefix = activeBorderFn("──");
-		const firstPrompt = this.getPromptPrefix(hovered, busy);
-		const contPrompt = hovered ? rgbFg(COLOR_DIM_SLATE, "· ") : thm.fg("borderMuted", "· ");
+		// Hand the pulse back to the editor when no live tool or reasoning row is visible.
+		const busy = st.agentBusy && Date.now() - st.lastActiveRenderAt > 150;
+		const borderPrefix = busy ? pulse("━━") : border("──");
+		const firstPrompt = this.getPromptPrefix();
+		const contPrompt = thm.fg("muted", "· ");
 		const autocompleteIndent = " ".repeat(PROMPT_PREFIX_WIDTH);
 
 		const out: string[] = new Array(lines.length);
@@ -2367,7 +1976,7 @@ class ArrowPromptEditor extends CustomEditor {
 				const lineHovered = hovered && st.hoverSubRow === i;
 				lineStr = lineStr.replace(
 					/(?<!\x1b\[7m)(\[paste #\d+(?: (?:\+\d+ lines|\d+ chars))?\])/g,
-					(m) => (lineHovered ? rgbFg(COLOR_AMBER, bold(m)) : rgbFg(COLOR_CYAN, bold(m))),
+					(m) => fg(lineHovered ? "accent" : "muted", bold(m)),
 				);
 			}
 			out[i] = `${prefix}${lineStr}`;
@@ -2526,26 +2135,16 @@ function installCollapsibleUserMessageRenderer(): void {
 			const previewLines = contentLines.slice(0, previewCount);
 			const hiddenCount = Math.max(1, totalLines - previewCount);
 
-			const foldLine = hovered
-				? styleWithUserBg(
-						`${rgbFg(COLOR_CYAN, bold("▶"))} ${rgbFg(COLOR_PURPLE, bold(`📋 已折叠 ${hiddenCount} 行用户输入 (共 ${totalLines} 行 · ${charCount.toLocaleString()} 字符)`))}  ${rgbFg(COLOR_CYAN, bold("[ ✦ 点击展开完整内容 ]"))}`,
-					)
-				: styleWithUserBg(
-						`${fg("borderAccent", "▸")} ${fg("muted", `📋 已折叠 ${hiddenCount} 行用户输入`)} ${fg("dim", `(共 ${totalLines} 行 · ${charCount.toLocaleString()} 字符 · 点击或 Ctrl+O 展开)`)}`,
-					);
+			const foldLine = styleWithUserBg(`${disclosure(false, hovered)} ${fg(hovered ? "accent" : "muted",
+				`还有 ${hiddenCount} 行 · ${charCount.toLocaleString()} 字符${hovered ? " · 展开" : ""}`)}`);
 
 			return [lines[0]!, ...previewLines, foldLine, lines[lines.length - 1]!];
 		}
 
 		// 2. Expanded state for large messages (or manually expanded messages)
 		if (shouldAutoCollapse || this.__userExpanded === true) {
-			const collapseBar = hovered
-				? styleWithUserBg(
-						`${rgbFg(COLOR_AMBER, bold("▼"))} ${rgbFg(COLOR_PURPLE, bold(`📋 完整用户输入 (共 ${totalLines} 行 · ${charCount.toLocaleString()} 字符)`))}  ${rgbFg(COLOR_AMBER, bold("[ ✦ 点击折叠收起 ]"))}`,
-					)
-				: styleWithUserBg(
-						`${fg("accent", "▾")} ${fg("dim", `📋 用户输入共 ${totalLines} 行 (${charCount.toLocaleString()} 字符 · 点击或 Ctrl+O 折叠收起)`)}`,
-					);
+			const collapseBar = styleWithUserBg(`${disclosure(true, hovered)} ${fg(hovered ? "accent" : "muted",
+				`共 ${totalLines} 行 · ${charCount.toLocaleString()} 字符${hovered ? " · 收起" : ""}`)}`);
 
 			if (totalLines > 12) {
 				return [lines[0]!, collapseBar, ...contentLines, collapseBar, lines[lines.length - 1]!];
@@ -2556,11 +2155,7 @@ function installCollapsibleUserMessageRenderer(): void {
 		// 3. Medium multi-line message (2-6 lines) in default expanded state:
 		// Show hover hint inside the existing bottom padding line (0 layout height shift!)
 		if (hovered) {
-			const bottomHint =
-				OSC133_END_PREFIX +
-				styleWithUserBg(
-					`${rgbFg(COLOR_AMBER, bold("▾"))} ${rgbFg(COLOR_AMBER, bold(`[ ✦ 点击折叠此条输入 (共 ${totalLines} 行) ]`))}`,
-				);
+			const bottomHint = OSC133_END_PREFIX + styleWithUserBg(fg("accent", `▾ 折叠输入 · ${totalLines} 行`));
 			return [...lines.slice(0, -1), bottomHint];
 		}
 
@@ -2641,7 +2236,7 @@ function installFullHistoryPreserver() {
 		const compactionCount = allEntries.filter((e: any) => e.type === "compaction").length;
 		if (compactionCount > 0) {
 			const times = compactionCount === 1 ? "1 次" : `${compactionCount} 次`;
-			this.showStatus?.(`📦 会话已压缩 ${times}（上方完整历史记录已保留，输入 /history 可切换精简/完整视图）`);
+			this.showStatus?.(`会话已压缩 ${times} · 历史已保留 · /history 切换视图`);
 		}
 	};
 
@@ -2684,23 +2279,10 @@ function installFullHistoryPreserver() {
 		const innerWidth = Math.max(20, width - visibleWidth(pad) * 2);
 		const tokenStr = Number(this.message?.tokensBefore ?? 0).toLocaleString();
 
-		const borderColor = hovered
-			? (s: string) => rgbFg(COLOR_CYAN, s)
-			: (s: string) => fg("borderAccent", s);
-		const chevron = this.expanded
-			? hovered
-				? rgbFg(COLOR_AMBER, bold("▼"))
-				: fg("accent", bold("▾"))
-			: hovered
-				? rgbFg(COLOR_CYAN, bold("▶"))
-				: fg("borderAccent", "▸");
-		const badge = hovered
-			? this.expanded
-				? `  ${rgbFg(COLOR_AMBER, bold("[ ✦ 点击收起压缩摘要 ]"))}`
-				: `  ${rgbFg(COLOR_CYAN, bold("[ ✦ 点击展开压缩摘要 ]"))}`
-			: fg("dim", this.expanded ? " (点击收起摘要)" : " (点击展开摘要)");
-
-		const titleText = `${chevron} 📦 ${bold("上下文已压缩")} ${fg("muted", `(压缩前 ${tokenStr} tokens · 上方历史记录已保留)`)}${badge}`;
+		const borderColor = (s: string) => fg(hovered ? "accent" : "borderMuted", s);
+		const chevron = disclosure(this.expanded, hovered);
+		const badge = hovered ? fg("accent", this.expanded ? "  收起摘要" : "  展开摘要") : "";
+		const titleText = `${chevron} ${bold("上下文已压缩")}  ${fg("muted", `压缩前 ${tokenStr} tokens · 已保留历史`)}${badge}`;
 		const ruleWidth = Math.max(6, innerWidth);
 		const topRule = `${pad}${borderColor(`╭${"─".repeat(Math.max(1, ruleWidth - 2))}╮`)}`;
 		const bottomRule = `${pad}${borderColor(`╰${"─".repeat(Math.max(1, ruleWidth - 2))}╯`)}`;

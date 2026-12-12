@@ -14,7 +14,7 @@
 - **持久记忆**。分别在项目的 `.pi/MEMORY.md` 和全局的 `~/.pi/agent/MEMORY.md` 保存笔记，会话启动时自动加载。
 - **双模型分工与子代理**。通过 `/fast-model` 为辅助任务设置默认轻量模型。内置 4 个子代理（`scout`、`planner`、`reviewer`、`worker`）与 3 个串联工作流模板。
 - **安全与辅助工具**。支持 Auto Mode 命令审核、敏感路径写保护、规划模式、会话移交（`/handoff`）、Git 检查点、交互式终端、联网搜索与抓取，以及 `.claude/rules/` 规则加载。
-- **主题**。提供 `tokyo-night`、`catppuccin-mocha` 和 `catppuccin-latte` 三套配色，支持明暗主题配对。
+- **主题**。Graphite 浅色与深色主题跟随终端外观切换，也可选择 Tokyo Night 或 Catppuccin。
 
 [快速开始](#快速开始) · [上下文与回溯](#上下文记忆与回溯) · [子代理与安全](#双模型分工子代理与安全) · [配置](#配置) · [命令与快捷键](#命令与快捷键) · [测试](#测试)
 
@@ -66,13 +66,20 @@ pi install git+https://github.com/ThomasZB/pi-config.git
 
 `extensions/pretty-ui.ts` 和 `extensions/pretty-footer.ts` 让连续调用工具时的终端输出更易读。
 
-- 输入区与状态指示：输入框左侧显示 `❯ `，按普通对话、`/command`、 `!shell` 三种模式着色，多行换行以 `· ` 对齐；支持鼠标悬停高亮和 24-bit Truecolor 活动动画，空闲时自动停掉定时器。
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/pretty-ui-dark.png">
+  <img src="images/pretty-ui-light.png" alt="Pi 示例会话，展示工具汇总、文件差异和正在运行的命令">
+</picture>
+
+- 输入区左侧的 `❯` 按普通对话、`/command`、`!shell` 三种模式着色。真彩色终端下，鼠标悬停时边框渐变高亮，当前任务用主题色呼吸动画标识。使用 `PI_REDUCE_MOTION=1 pi` 启动可关闭渐变和呼吸动画，保留静态状态和操作提示。
 - 粘贴与长消息折叠：输入框内粘贴超过 5 行或 400 个字符会收拢为 `[paste #N +M lines]`；发送后的用户消息超过 6 行或 450 个字符会折叠为 3 行预览。点击卡片、输入 `/fold` 或按 `Ctrl+Alt+F` 可以展开或收起。
-- 命令合并与独立 diff 卡片：工具调用前的中间思考在开始执行后自动收起为 0 行；连续的读取、搜索、bash 或 `codemode` 调用会合并成一张可点击展开的汇总卡片；`write`、`edit` 以及修改了文件的 `codemode` 调用始终保留为独立 diff 卡片，默认展示紧凑预览，点击或按 `Ctrl+O` 可看完整变更。可用 `/compact-tools` 切换回原始输出。
+- 连续调用工具时，执行中显示当前操作，完成后收成一行，点击可查看每一步。失败时保留错误摘要。`write`、`edit` 以及修改文件的 `codemode` 调用会单独显示文件预览，点击或按 `Ctrl+O` 可展开。用 `/compact-tools` 切换回原始输出。
 - Markdown 与压缩后历史保留：支持标题、带框代码块、多级列表和任务复选框渲染（`/pretty-md`）。触发 `/compact` 或自动压缩后，本地终端滚动区仍可保留压缩前的完整对话视图，同时发给模型的上下文依然是压缩后的版本（`/history` 可切换）。
-- 双行状态栏（`/footer`）：第 1 行显示工作目录、Git 分支、扩展状态、当前模型和思考强度；第 2 行显示上下文占用进度条、输入/输出 token 数、提示词缓存命中率、累计费用和对话轮数。
+- 双行状态栏（`/footer`）优先显示项目、模型、思考强度和上下文用量。空间充足时显示分支、扩展状态、路径、输入输出量、缓存、费用和轮数。进度条按完整窗口计算，达到自动压缩阈值的 85% 和 95% 时分别使用警告色和错误色。关闭自动压缩时以窗口容量为准。
 - 上下文占用拆解（`/context`）：结合最近一轮 API 返回的真实 token 数进行校准，把窗口拆成 `System & Memory`、`Tool Definitions`、`Messages`、`Tool Outputs`、`Autocompact Buffer` 和 `Free Space` 六项，同时列出微压缩省下的 token 数以及占用 token 最多的 5 个条目，按用量降序排列，并标注各自的 `#seq`。
-- 主题（`themes/`）：提供 `tokyo-night`、`catppuccin-mocha` 和 `catppuccin-latte`，未设置主题时，安装脚本会选用明暗配对 `catppuccin-latte/tokyo-night`。
+- 子代理任务有独立的进度卡。并行任务按派发顺序显示，空心圆表示排队，进程启动后开始计时。运行时点击可收起进度，完成后点击可查看输出。失败原因会保留在折叠视图里。
+- Graphite 默认使用 `graphite-light/graphite-dark` 明暗配对，安装脚本会保留已有主题。可以用 `pi --use-theme graphite-light/graphite-dark` 临时试用。预览中的终端背景为纸白 `#FAF9F6` 和石墨灰 `#191A1D`，Pi 会沿用你的终端底色。`/settings` 里也可以选 `tokyo-night`、`catppuccin-mocha` 或 `catppuccin-latte`。
+- 文件预览按文件类型为上下文和新文件添加语法高亮。修改行保留加减号，并用主题的增删色标记。
 
 ## 上下文、记忆与回溯
 
@@ -149,7 +156,7 @@ pi install git+https://github.com/ThomasZB/pi-config.git
 
 [`settings.example.json`](../settings.example.json) 展示了安装脚本新建配置时使用的设置。已有配置或通过 `pi install` 安装时，请以自己的 `settings.json` 为准。
 
-- `theme` 使用 `catppuccin-latte/tokyo-night` 配对亮色和暗色主题。
+- `theme` 使用 `graphite-light/graphite-dark` 配对亮色和暗色主题。
 - `defaultTools` 添加 `["+grep", "+find", "+ls", "+codemode"]`。
 - `fastModel` 指定[辅助任务的默认轻量模型](#轻量模型)。
 - `autoCompact` 支持百分比或 token 数量。示例推荐 `"80%"`。未设置时沿用 Pi 原生压缩配置。设为 `"auto"` 可恢复原生阈值，设为 `"off"` 可关闭按阈值自动压缩。
@@ -198,7 +205,7 @@ bash tests/verify.sh 1.10.0
 extensions/   Pi 扩展（UI、状态栏、压缩、回溯、记忆、子代理、规划模式、安全与工具）
 agents/       子代理定义（scout、planner、reviewer、worker）
 prompts/      串联工作流提示词模板（scout-and-plan、implement、implement-and-review）
-themes/       终端配色主题（tokyo-night、catppuccin-mocha、catppuccin-latte）
+themes/       Graphite 浅色和深色、Tokyo Night、Catppuccin Mocha 和 Latte
 tests/        离线回归测试与验证脚本
 install.sh    安装脚本（复制或 --link 链接到 ~/.pi/agent）
 settings.example.json   包含主题、fastModel、autoCompact 与 microCompaction 的示例配置

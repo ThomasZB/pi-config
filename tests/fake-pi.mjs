@@ -14,7 +14,15 @@ function message(i, tools) {
 }
 // Avoid leaking a process if a regression breaks both termination paths.
 setTimeout(() => process.exit(1), 15000).unref();
-if (task === "Task: hang") {
+if (task === "Task: progress") {
+	emit({ type: "turn_start" });
+	emit({ type: "message_update", assistantMessageEvent: { type: "thinking_start" } });
+	for (let i = 0; i < 100; i++) emit({ type: "message_update", assistantMessageEvent: { type: "thinking_delta" } });
+	message(1, true);
+	emit({ type: "tool_execution_start", toolCallId: "1", toolName: "read", args: { path: "/tmp/目录/main.ts" } });
+	emit({ type: "tool_execution_end", toolCallId: "1" });
+	message(2, false);
+} else if (task === "Task: hang") {
 	process.on("SIGTERM", () => {});
 	setInterval(() => {}, 1000);
 } else if (task === "Task: repeat") {

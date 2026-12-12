@@ -1,4 +1,7 @@
 import test from "node:test";
+import { AssistantMessageComponent, getMarkdownTheme, ToolExecutionComponent } from "@earendil-works/pi-coding-agent";
+import { Container, Markdown, ScrollView, visibleWidth } from "@earendil-works/pi-tui";
+import { stripVTControlCharacters } from "node:util";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -12,6 +15,8 @@ import { selectWindowsWithFastModel } from "./extensions/session-recall.ts";
 import subagent from "./extensions/subagent/index.ts";
 import { createScoutGuard } from "./extensions/subagent/scout-guard.ts";
 import todo from "./extensions/todo.ts";
+
+import { loadThemeFromPath, setThemeInstance } from "./node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/theme.js";
 
 const noop = () => {};
 const theme = { fg: (_, text) => text, bold: String, strikethrough: String };
@@ -106,7 +111,7 @@ test("scout detects long repeated tool sequences without matching distinct reque
 	assert.equal(guard.check({ content: [{ type: "text", text: "done" }] }, 50), undefined);
 });
 
-async function dispatch(t, params, limits = {}) {
+async function dispatch(t, params, limits = {}, update) {
 	const { records, tool } = register(subagent);
 	const cwd = mkdtempSync(resolve("dispatch-"));
 	mkdirSync(resolve(cwd, ".pi"));
@@ -118,9 +123,31 @@ async function dispatch(t, params, limits = {}) {
 	const original = process.argv[1];
 	process.argv[1] = resolve("fake-pi.mjs");
 	t.after(() => { process.argv[1] = original; });
-	const result = await tool.execute("", params, AbortSignal.timeout(12000), undefined, ctx);
+	const result = await tool.execute("", params, AbortSignal.timeout(12000), update, ctx);
 	return { records, result };
 }
+
+test("parallel reports queued and live workers until their subprocesses exit", async t => {
+	const tasks = Array.from({ length: 5 }, () => ({ agent: "worker", task: "progress" }));
+	const updates = [];
+	const { result } = await dispatch(t, { tasks }, {}, partial => updates.push(partial));
+	const first = updates[0].details.results;
+	assert.ok(first.every(r => r.exitCode === -1));
+	assert.equal(first.filter(r => r.startedAt === undefined).length, 4);
+	assert.match(updates[0].content[0].text, /0\/5 done, 1 running, 4 queued/);
+	assert.ok(updates.length < 50, "token deltas should not trigger one update each");
+	for (let i = 0; i < tasks.length; i++) {
+		const rows = updates.map(update => update.details.results[i]);
+		assert.ok(rows.some(r => r.activity === "思考中"));
+		const reading = rows.find(r => r.activity === "read main.ts");
+		assert.equal(reading.exitCode, -1);
+		assert.equal(reading.usage.turns, 1);
+		assert.equal(reading.messages.length, 1);
+		assert.equal(result.details.results[i].exitCode, 0);
+		assert.ok(result.details.results[i].durationMs >= 0);
+	}
+	assert.match(updates.at(-1).content[0].text, /5\/5 done, 0 running, 0 queued/);
+});
 
 test("parallel loop termination preserves partial text, child usage and worker success", async t => {
 	const { result, records } = await dispatch(t, { tasks: [{ agent: "scout", task: "repeat" }, { agent: "worker", task: "ok" }] });
@@ -159,6 +186,243 @@ test("turn cap stops a chain before the next agent starts", async t => {
 test("deadline kills a child ignoring SIGTERM", async t => {
 	const { result } = await dispatch(t, { agent: "scout", task: "hang" }, { timeoutSeconds: 1 });
 	assert.match(result.content[0].text, /timed out after 1s/);
+});
+
+test("footer budgets for the project, model and context before optional labels", async () => {
+	const { hooks } = register(prettyFooter, { getThinkingLevel: () => "medium", getFlag: () => "75%" });
+	let factory;
+	const ctx = {
+		hasUI: true, ui: { setFooter: f => { factory = f; } },
+		model: { provider: "provider", id: "vendor/model-1", reasoning: true, contextWindow: 200000 },
+		getContextUsage: () => ({ contextWindow: 200000, tokens: 144000, percent: 72 }),
+		sessionManager: { getSessionId: noop, getLeafId: noop, getEntries: () => [],
+			getCwd: () => "/work/很长的路径/测试项目", getSessionName: () => "A long session name" },
+	};
+	await hooks.session_start({}, ctx);
+	const palette = { ...theme, fg: (color, text) => color === "error" ? `\x1b[31m${text}\x1b[39m` : text };
+	const footer = factory({}, palette, { onBranchChange: noop, getGitBranch: () => "feature/" + "x".repeat(55),
+		getExtensionStatuses: () => new Map([["plan", "计划\n模式"]]), getAvailableProviderCount: () => 2 });
+	for (let width = 1; width <= 160; width++) {
+		const lines = footer.render(width);
+		assert.equal(lines.length, 2);
+		assert.ok(lines.every(line => visibleWidth(line) <= width && !line.includes("\n")), `width ${width}`);
+		if (width >= 38) {
+			assert.match(stripVTControlCharacters(lines[0]), /测试项目.*model-1 · medium/);
+			assert.match(lines[1], /\x1b\[31m72%.*144k\/200k/);
+		}
+	}
+	ctx.getContextUsage = () => ({ tokens: null, percent: null, contextWindow: 200000 });
+	assert.match(footer.render(80)[1], /–\/200k/);
+});
+
+function luminance(hex) {
+	const [r, g, b] = hex.slice(1).match(/../g).map(channel => {
+		const c = Number.parseInt(channel, 16) / 255;
+		return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+	});
+	return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+test("Graphite text roles meet 4.5:1 on the reference background and panels", () => {
+	for (const mode of ["dark", "light"]) {
+		const { colors, vars, export: backgrounds } = JSON.parse(readFileSync(`themes/graphite-${mode}.json`, "utf8"));
+		const resolve = label => vars[colors[label]] ?? colors[label];
+		const surfaces = [backgrounds.pageBg, ...["userMessageBg", "customMessageBg", "selectedBg", "toolSuccessBg", "toolErrorBg"].map(resolve)];
+		const roles = ["text", "muted", "dim", "accent", "error", "warning", "success", "thinkingText", "mdCode",
+			"toolDiffAdded", "toolDiffRemoved", ...Object.keys(colors).filter(key => key.startsWith("syntax"))];
+		for (const surface of surfaces) {
+			for (const role of roles) {
+				const ratio = (luminance(resolve(role)) + 0.05) / (luminance(surface) + 0.05);
+				assert.ok(Math.max(ratio, 1 / ratio) >= 4.5, `${mode} ${role} on ${surface}`);
+			}
+		}
+	}
+});
+
+test("switching Graphite themes recolors file previews and narrow Markdown without changing their text", async () => {
+	const { hooks } = register(prettyUI);
+	const edit = mockTool("edit", { path: "demo.ts" }, {
+		details: { diff: " 11 const a = 1;\n-12 const b = 0;\n+12 const b = a;" }, durationMs: 100,
+	});
+	const write = mockTool("write", { path: "demo.ts", content: "const a = 1;" }, { durationMs: 100 });
+	let previous;
+	for (const mode of ["light", "dark"]) {
+		const theme = loadThemeFromPath(`themes/graphite-${mode}.json`, "truecolor");
+		assert.equal(theme.appearance, mode);
+		setThemeInstance(theme);
+		await hooks.session_start({}, { hasUI: true, ui: { theme, setEditorComponent: noop } });
+		const lines = edit.render(56);
+		assert.ok(lines.every(line => visibleWidth(line) <= 56));
+		for (const row of [lines[2], write.render(56)[2]]) assert.ok(row.includes(theme.fg("syntaxKeyword", "const")));
+		assert.ok(lines[3].includes(theme.getBgAnsi("toolErrorBg")));
+		assert.ok(lines[4].includes(theme.getBgAnsi("toolSuccessBg")));
+		const md = new Markdown("# 代码预览\n\n~~~typescript info\nconst a = 1;\n~~~", 0, 0, getMarkdownTheme());
+		for (const width of [8, 12, 32]) {
+			const output = md.render(width);
+			assert.ok(output.every(line => visibleWidth(line) <= width));
+			assert.ok(output.some(line => stripVTControlCharacters(line).includes("╭")));
+		}
+		if (previous) {
+			assert.notEqual(previous[2], lines[2]);
+			assert.deepEqual(previous.map(stripVTControlCharacters), lines.map(stripVTControlCharacters));
+		}
+		previous = lines;
+	}
+});
+
+function mockTool(toolName, args, result) {
+	return Object.assign(Object.create(ToolExecutionComponent.prototype), {
+		toolName, args, isPartial: !result, result, outputPad: 2, ui: { requestRender: noop },
+	});
+}
+
+test("streaming reuses Markdown while honoring the last transform and new content", async () => {
+	const { hooks } = register(prettyUI);
+	const theme = loadThemeFromPath("themes/graphite-dark.json", "truecolor");
+	setThemeInstance(theme);
+	await hooks.session_start({}, { hasUI: true, ui: { theme, setEditorComponent: noop } });
+	const host = Object.assign(Object.create(AssistantMessageComponent.prototype), {
+		contentContainer: new Container(), outputPad: 1, markdownTheme: getMarkdownTheme(),
+		thinkingVisibilityOverrides: new Map(), markdownTransformers: [
+			(text, ctx) => text + (ctx.isStreaming ? "" : " done"),
+		],
+	});
+	const update = (s, streaming) => {
+		host.updateContent({ content: [{ type: "text", text: s }] }, streaming);
+		return host.contentContainer.render(56).map(stripVTControlCharacters).map(line => line.trimEnd());
+	};
+	const view = new ScrollView(host.contentContainer, { follow: "end", scrollbar: "hidden" });
+	const old = update("## 任务\n\n第一段\n\n第二", true);
+	view.updateLayout(old.length, 3, noop);
+	view.scrollBy(-2);
+	const readingAt = view.scrollTop;
+	assert.equal(view.isFollowingEnd, false);
+	const block = host.contentContainer.children[1];
+	const next = update("## 任务\n\n第一段\n\n第二段", true);
+	assert.equal(host.contentContainer.children[1], block);
+	assert.deepEqual(next.slice(0, -1), old.slice(0, -1));
+	assert.match(next.at(-1), /第二段$/);
+	const more = update("## 任务\n\n第一段\n\n第二段\n\n" + "新增文字".repeat(120), true);
+	view.updateLayout(more.length, 3, noop);
+	assert.equal(view.scrollTop, readingAt);
+	assert.deepEqual(more.slice(readingAt, readingAt + 3), old.slice(readingAt, readingAt + 3));
+	view.scrollToEnd();
+	assert.equal(view.scrollTop, more.length - 3);
+	assert.match(update("## 任务\n\n第一段\n\n第二段", false).at(-1), /第二段 done$/);
+});
+
+test("subagents keep a fixed row order and separate adjacent tool groups", async t => {
+	const { hooks } = register(prettyUI);
+	await hooks.session_start({}, { hasUI: true, ui: { theme, setEditorComponent: noop } });
+	t.after(() => hooks.session_shutdown());
+	const chat = new Container();
+	t.mock.method(Date, "now", () => 100000);
+	const rows = [
+		{ agent: "scout", task: "定位界面", startedAt: Date.now() - 65000, activity: "read main.ts", exitCode: -1 },
+		{ agent: "worker", task: "改动\n文件", exitCode: -1 },
+	];
+	const result = { content: [{ type: "text", text: "output" }], details: { mode: "parallel", results: rows } };
+	const group = mockTool("subagent", {});
+	group.result = result;
+	chat.addChild(mockTool("read", { path: "first.ts" }, { content: [] }));
+	chat.addChild(group);
+	chat.addChild(mockTool("read", { path: "last.ts" }, { content: [] }));
+	const render = (w = 64) => chat.render(w).filter(Boolean);
+	const before = render();
+	assert.equal(before.length, 5);
+	assert.match(before[1], /并行.*0\/2/);
+	assert.match(before[2], /scout.*read main.ts.*1:05/);
+	assert.match(before[3], /worker.*排队中/);
+	rows[1].exitCode = 0;
+	const after = render();
+	assert.equal(after.length, before.length);
+	assert.match(after[1], /1\/2/);
+	assert.match(after[3], /✓ worker/);
+	for (let w = 10; w < 80; w++) assert.ok(render(w).every(l => visibleWidth(l) <= w && !l.includes("\n")));
+	const click = () => group.handleMouse({ type: "click", button: "left", y: 1 });
+	click();
+	assert.equal(render().length, 3);
+	click();
+	rows[0].exitCode = 0;
+	group.isPartial = false;
+	assert.equal(render().length, 3);
+	click();
+	assert.match(render().at(-2), /output/);
+	click();
+	rows[0].exitCode = 1;
+	rows[0].errorMessage = "timed out\npartial output";
+	assert.match(render()[2], /✗ scout.*timed out/);
+	assert.doesNotMatch(render().join(""), /partial output/);
+});
+
+test("tool groups stay compact, expose errors and preserve row hit targets after expansion", async () => {
+	const { hooks } = register(prettyUI);
+	await hooks.session_start({}, { hasUI: true, ui: { theme, setEditorComponent: noop } });
+	const chat = new Container();
+	const result = { content: [{ type: "text", text: "file content" }], durationMs: 350 };
+	const first = mockTool("read", { path: "目录/文件.ts" }, result);
+	const last = mockTool("bash", { command: "npm test" });
+	chat.addChild(first);
+	chat.addChild(last);
+	const render = (width = 56) => chat.render(width).filter(Boolean);
+	const click = y => ({ type: "click", button: "left", y });
+	assert.match(render().join("\n"), /执行中.*\n.*npm test/);
+	last.isPartial = false;
+	last.result = result;
+	const [summary] = render();
+	assert.equal(render().length, 1);
+	assert.match(summary, /读取 1 · 命令 1.*700ms$/);
+	last.handleMouse({ type: "move", y: 1 });
+	assert.match(render()[0], /展开历史/);
+	assert.equal(visibleWidth(render()[0]), visibleWidth(summary));
+	last.handleMouse(click(1));
+	assert.equal(render().length, 3);
+	first.handleMouse(click(2));
+	assert.match(render().join("\n"), /file content/);
+	first.handleMouse(click(1));
+	assert.equal(render().length, 1);
+	first.result = { ...result, isError: true, content: [{ type: "text", text: "file missing\ntrace" }] };
+	assert.match(render().join("\n"), /1 失败.*\n.*file missing/);
+	assert.ok(render(16).every(line => visibleWidth(line) <= 16));
+	await hooks.session_shutdown();
+});
+
+test("file previews retain the filename and change counts when the directory is too long", async () => {
+	const { hooks } = register(prettyUI);
+	await hooks.session_start({}, { hasUI: true, ui: { theme, setEditorComponent: noop } });
+	const edit = mockTool("edit", { path: "目录/".repeat(30) + "demo.ts" }, {
+		details: { diff: "-12 const a = 0;\n+12 const a = 1;" }, durationMs: 100,
+	});
+	const lines = edit.render(36);
+	assert.equal(edit.render(36), lines);
+	assert.notEqual(edit.render(50), lines);
+	assert.equal(visibleWidth(edit.render(50)[1]), 50);
+	assert.match(lines[1], /demo\.ts.*\+1  −1$/);
+	assert.ok(lines.every(line => visibleWidth(line) <= 36));
+	edit.handleMouse({ type: "move", y: 1 });
+	assert.equal(edit.render(36).length, lines.length);
+	edit.handleMouse({ type: "click", button: "left", y: 1 });
+	assert.equal(edit.render(36).filter(Boolean).length, 1);
+	edit.handleMouse({ type: "click", button: "left", y: 1 });
+	assert.deepEqual(edit.render(36), lines);
+});
+
+test("truecolor activity uses the theme and changes color without moving text", async t => {
+	const { hooks } = register(prettyUI);
+	const colors = { accent: "90;140;250", borderMuted: "10;20;30" };
+	const palette = { ...theme, fg: (color, text) => colors[color] ? `\x1b[38;2;${colors[color]}m${text}\x1b[39m` : text };
+	await hooks.session_start({}, { hasUI: true, ui: { theme: palette, setEditorComponent: noop } });
+	t.after(() => hooks.session_shutdown());
+	let clock = 0;
+	t.mock.method(performance, "now", () => clock);
+	const tool = mockTool("read", { path: "src/main.ts" });
+	const start = tool.render(48)[1];
+	clock = 1200;
+	const peak = tool.render(48)[1];
+	assert.equal(stripVTControlCharacters(start), stripVTControlCharacters(peak));
+	assert.match(peak, /90;140;250m◉/);
+	if (process.env.PI_REDUCE_MOTION === "1") assert.equal(start, peak);
+	else assert.match(start, /38;62;107m◉/);
 });
 
 test("pretty editor accepts bracketed paste and renders the text", async () => {

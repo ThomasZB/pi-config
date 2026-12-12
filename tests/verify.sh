@@ -8,7 +8,7 @@ modules="${PI_NODE_MODULES:-$install_dir/releases/$version/node_modules}"
 test -d "$modules/@earendil-works/pi-coding-agent" || { echo "Missing Pi dependencies in $modules" >&2; exit 1; }
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
-cp -R extensions agents tests/*.mjs "$work/"
+cp -R extensions agents themes tests/*.mjs "$work/"
 ln -s "$(cd "$modules" && pwd)" "$work/node_modules"
 printf '%s\n' '{"type":"module"}' > "$work/package.json"
 export PI_CODING_AGENT_DIR="$work"

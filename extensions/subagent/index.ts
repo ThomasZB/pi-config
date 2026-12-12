@@ -421,9 +421,12 @@ interface SingleResult {
 	stopReason?: string;
 	errorMessage?: string;
 	step?: number;
+	startedAt?: number;
+	durationMs?: number;
+	activity?: string;
 }
 
-interface SubagentDetails {
+export interface SubagentDetails {
 	mode: "single" | "parallel" | "chain";
 	agentScope: AgentScope;
 	projectAgentsDir: string | null;
@@ -611,13 +614,25 @@ async function runSingleAgent(
 		step,
 	};
 
+	const activeTools = new Map<string, string>();
+	let activity = "启动中";
 	const emitUpdate = () => {
-		if (onUpdate) {
-			onUpdate({
-				content: [{ type: "text", text: getFinalOutput(currentResult.messages) || "(running...)" }],
-				details: makeDetails([currentResult]),
-			});
-		}
+		if (!onUpdate) return;
+		// Keep the exit status pending until the child actually closes. Do not
+		// mutate a previously published snapshot when finalizing the child.
+		const progress = {
+			...currentResult, exitCode: -1, activity,
+			usage: { ...currentResult.usage }, messages: currentResult.messages.slice(),
+		};
+		onUpdate({
+			content: [{ type: "text", text: getFinalOutput(currentResult.messages) || "(running...)" }],
+			details: makeDetails([progress]),
+		});
+	};
+	const showActivity = (next: string) => {
+		if (next === activity) return;
+		activity = next;
+		emitUpdate();
 	};
 
 	try {
@@ -642,6 +657,8 @@ async function runSingleAgent(
 				shell: false,
 				stdio: ["ignore", "pipe", "pipe"],
 			});
+			currentResult.startedAt = Date.now();
+			emitUpdate();
 			let buffer = "";
 			let killTimer: ReturnType<typeof setTimeout> | undefined;
 			const terminate = () => {
@@ -671,6 +688,25 @@ async function runSingleAgent(
 					return;
 				}
 
+				// Emit state transitions only. No streamed text or reasoning is copied to status rows.
+				if (event.type === "tool_execution_start" || event.type === "tool_execution_end") {
+					if (event.type === "tool_execution_start") {
+						const file = typeof event.args?.path === "string" ? path.basename(event.args.path) : "";
+						activeTools.set(event.toolCallId, [event.toolName, file].filter(Boolean).join(" "));
+					} else activeTools.delete(event.toolCallId);
+					const first = activeTools.values().next().value;
+					showActivity(first ? first + (activeTools.size > 1 ? ` +${activeTools.size - 1}` : "") : "等待响应");
+					return;
+				}
+				if (event.type === "turn_start" && !activeTools.size) showActivity("等待响应");
+				if (event.type === "message_update" && !activeTools.size) {
+					switch (event.assistantMessageEvent?.type) {
+						case "thinking_start": showActivity("思考中"); break;
+						case "text_start": showActivity("输出中"); break;
+						case "toolcall_start": showActivity("准备调用"); break;
+					}
+					return;
+				}
 				if (event.type === "entry_appended" && event.entry?.type === "usage") {
 					const { provider, model, usage } = event.entry;
 					dispatchDefaults.appendUsage({ kind: "subagent", note: agentName, provider, model, usage });
@@ -735,6 +771,7 @@ async function runSingleAgent(
 
 		signal?.throwIfAborted();
 		currentResult.exitCode = exitCode;
+		currentResult.durationMs = Math.max(0, Date.now() - currentResult.startedAt!);
 		if (limitReason) {
 			currentResult.exitCode = 1;
 			currentResult.stopReason = "error";
@@ -953,7 +990,7 @@ export default function (pi: ExtensionAPI) {
 						agent: params.tasks[i].agent,
 						agentSource: "unknown",
 						task: params.tasks[i].task,
-						exitCode: -1, // -1 = still running
+						exitCode: -1, // Pending without a start time means queued.
 						messages: [],
 						stderr: "",
 						usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, turns: 0 },
@@ -962,11 +999,12 @@ export default function (pi: ExtensionAPI) {
 
 				const emitParallelUpdate = () => {
 					if (onUpdate) {
-						const running = allResults.filter((r) => r.exitCode === -1).length;
-						const done = allResults.filter((r) => r.exitCode !== -1).length;
+						const running = allResults.filter(r => r.exitCode === -1 && r.startedAt !== undefined).length;
+						const done = allResults.filter(r => r.exitCode !== -1).length;
+						const queued = allResults.length - done - running;
 						onUpdate({
 							content: [
-								{ type: "text", text: `Parallel: ${done}/${allResults.length} done, ${running} running...` },
+								{ type: "text", text: `Parallel: ${done}/${allResults.length} done, ${running} running, ${queued} queued...` },
 							],
 							details: makeDetails("parallel")([...allResults]),
 						});
@@ -1095,11 +1133,20 @@ export default function (pi: ExtensionAPI) {
 			return new Text(text, 0, 0);
 		},
 
-		renderResult(result, { expanded }, theme, _context) {
+		renderResult(result, { expanded, isPartial }, theme, _context) {
 			const details = result.details as SubagentDetails | undefined;
 			if (!details || details.results.length === 0) {
 				const text = result.content[0];
 				return new Text(text?.type === "text" ? text.text : "(no output)", 0, 0);
+			}
+
+			if (isPartial) {
+				const rows = details.results.map(r => {
+					if (r.exitCode === -1) return theme.fg(r.startedAt ? "accent" : "muted",
+						`${r.startedAt ? "◉" : "○"} ${r.agent}  ${r.activity ?? "排队中"}`);
+					return isFailedResult(r) ? theme.fg("error", `✗ ${r.agent}`) : theme.fg("muted", `✓ ${r.agent}`);
+				});
+				return new Text(rows.join("\n"), 0, 0);
 			}
 
 			const mdTheme = getMarkdownTheme();

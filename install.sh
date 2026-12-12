@@ -54,7 +54,7 @@ else
       try {
         const data = JSON.parse(fs.readFileSync(file, "utf8"));
         if (!data.theme) {
-          data.theme = "catppuccin-latte/tokyo-night";
+          data.theme = "graphite-light/graphite-dark";
         }
         if (!data.defaultTools) {
           data.defaultTools = ["+grep", "+find", "+ls", "+codemode"];
@@ -64,7 +64,7 @@ else
         }
         fs.writeFileSync(file, JSON.stringify(data, null, 2) + "\n", "utf8");
       } catch (e) {
-        console.error("⚠️ 无法自动更新 settings.json，请手动设置 \"theme\": \"catppuccin-latte/tokyo-night\"");
+        console.error("⚠️ 无法自动更新 settings.json，请手动设置 \"theme\": \"graphite-light/graphite-dark\"");
       }
     ' "$SETTINGS_FILE"
     echo "✅ 已保留原有模型配置并更新主题配置: ${SETTINGS_FILE}"
@@ -74,4 +74,4 @@ fi
 echo ""
 echo "🎉 安装完成！"
 echo "   - 如果正在运行 pi，直接输入: /reload"
-echo "   - 如果要切换主题，输入:     /settings -> Theme (可选 tokyo-night / catppuccin-mocha / catppuccin-latte)"
+echo "   - 在 /settings → Theme 中切换 Graphite、Tokyo Night 或 Catppuccin"

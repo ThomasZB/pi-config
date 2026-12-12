@@ -25,8 +25,7 @@ English | [中文](docs/README.zh.md)
 - **Safety and workflow helpers.** Auto Mode command review, protected path guards, plan mode,
   session handoff, git stash checkpoints, interactive shell support, web search/fetch, and
   `.claude/rules/` loading.
-- **Themes.** Three terminal themes (`tokyo-night`, `catppuccin-mocha`, `catppuccin-latte`) with
-  light/dark pairing.
+- **Themes.** Graphite Light and Dark follow the terminal appearance. Tokyo Night and both Catppuccin variants remain available.
 
 [Quick start](#quick-start) · [Context and recall](#context-memory-and-recall) ·
 [Subagents and safety](#dual-model-routing-subagents-and-safety) · [Configuration](#configuration) ·
@@ -90,16 +89,22 @@ Project agents in `.pi/agents/` are available when `agentScope` is `project` or 
 
 `extensions/pretty-ui.ts` and `extensions/pretty-footer.ts` keep long tool runs readable.
 
-- **Input editor and activity indicator.** Draws a `❯ ` prompt indicator colored by input mode
-  (normal prompt, `/command`, or `!shell`) with `· ` multiline alignment, hover highlights, and a
-  24-bit Truecolor activity animation. The animation timer stops when the agent is idle.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/pretty-ui-dark.png">
+  <img src="docs/images/pretty-ui-light.png" alt="Sample Pi session with grouped tools, an inline diff and a running command">
+</picture>
+
+- **Input and activity.** The `❯` prompt reflects the input mode. In truecolor terminals the editor
+  border fades on hover and a single theme-colored pulse follows the active task. Start Pi with
+  `PI_REDUCE_MOTION=1 pi` for static indicators and immediate hover feedback.
 - **Paste and user-message folding.** Pastes exceeding 5 lines or 400 characters collapse to
   `[paste #N +M lines]` inside the editor; sent user messages exceeding 6 lines or 450 characters
   collapse to a 3-line preview in the chat stream. Toggle either by clicking, `/fold`, or
   `Ctrl+Alt+F`.
 - **Tool grouping and standalone diffs.** Intermediate reasoning before tool calls folds away to 0
   lines once execution starts. Consecutive read, search, bash, or `codemode` calls merge into a
-  compact clickable group card, while `write`, `edit`, and file-editing `codemode` calls remain
+  single clickable summary on completion. Errors remain visible. File changes from `write`,
+  `edit`, and `codemode` remain
   standalone diff cards with a compact preview that expands on click or `Ctrl+O`. Toggle with
   `/compact-tools`.
 - **Markdown and scrollback.** Renders formatted headings, framed code blocks, lists, and task
@@ -107,13 +112,22 @@ Project agents in `.pi/agents/` are available when `agentScope` is `project` or 
   the local scrollback while only the compacted context is sent to the model (`/history`).
 - **Two-line footer (`/footer`).** Line 1 shows the working directory, git branch, extension
   statuses, active model, and thinking level. Line 2 shows the context usage bar, input/output
-  token counts, prompt cache hit rate, cumulative cost, and turn count.
+  token counts, prompt cache hit rate, cumulative cost, and turn count. Narrow windows prioritize the
+  project, model, thinking level, and context usage. The bar shows the full window and changes
+  color at 85% and 95% of the configured compaction threshold (or window if disabled).
 - **Context breakdown (`/context`).** Calibrated against actual API token usage from the latest
   turn, splitting the window into `System & Memory`, `Tool Definitions`, `Messages`, `Tool Outputs`,
   `Autocompact Buffer`, and `Free Space`. It shows tokens saved by micro-compaction and lists the
   five largest entries by token count, each labeled with its `#seq` for recall.
-- **Themes (`themes/`).** The installer pairs `catppuccin-latte` for light mode with `tokyo-night`
-  for dark mode when no theme is set. `catppuccin-mocha` is also available.
+- **Subagent progress.** Single, parallel and chained tasks have their own cards. Parallel workers
+  stay in dispatch order. Queued workers show an open circle, and elapsed time starts when the
+  process launches. Click to fold live rows or inspect completed output. Failures stay visible.
+- **Graphite themes.** The installer defaults to `graphite-light/graphite-dark` and keeps existing
+  selections. Try the pair with `pi --use-theme graphite-light/graphite-dark`. The previews use
+  terminal backgrounds of `#FAF9F6` (light) and `#191A1D` (dark). Pi leaves your terminal background
+  unchanged. You can still select `tokyo-night`, `catppuccin-mocha` or `catppuccin-latte` in `/settings`.
+- **File previews.** Context and new files use syntax highlighting for recognized languages.
+  Added and removed lines in edits keep their signs and use the theme's status colors.
 
 ## Context, memory, and recall
 
@@ -246,7 +260,7 @@ Remaining bundled extensions:
 [`settings.example.json`](settings.example.json) shows the settings used for a fresh script install.
 With `pi install` or an existing configuration, check these values in your own `settings.json`.
 
-- `theme` pairs `catppuccin-latte/tokyo-night` for light and dark modes.
+- `theme` pairs `graphite-light/graphite-dark` for light and dark modes.
 - `defaultTools` adds `["+grep", "+find", "+ls", "+codemode"]`.
 - `fastModel` sets the [shared default for auxiliary tasks](#fast-model).
 - `autoCompact` accepts percentages or token counts. The example recommends `"80%"`. If omitted,
@@ -303,7 +317,7 @@ offline tests. The tests use a mock Pi subprocess and make no live model calls.
 extensions/   Pi extensions (UI, footer, compaction, recall, memory, subagent, plan-mode, safety, tools)
 agents/       Subagent definitions (scout, planner, reviewer, worker)
 prompts/      Chained workflow prompt templates (scout-and-plan, implement, implement-and-review)
-themes/       Terminal color themes (tokyo-night, catppuccin-mocha, catppuccin-latte)
+themes/       Graphite Light and Dark, Tokyo Night, Catppuccin Mocha and Latte
 tests/        Offline regression tests and verification script
 install.sh    Installer script (copy or --link into ~/.pi/agent)
 settings.example.json   Sample Pi settings covering themes, fastModel, autoCompact, and microCompaction

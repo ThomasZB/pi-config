@@ -1,16 +1,7 @@
-/**
- * Pretty Footer Extension
- *
- * Replaces the monochrome default footer with a multi-colored 2-line status bar:
- * - Line 1: 📁 cwd   git-branch  [extension statuses]          (provider) ◆ model • ✦ thinking
- * - Line 2: CTX [▰▰▰▰▱▱▱▱▱▱▱▱] 32.5% (65.0k/200k)      ↑12.4k  ↓3.1k  ⚡R45.0k (78%)  $0.042  4 turns
- *
- * Commands:
- * - /footer: Toggle between the pretty footer and Pi's default footer
- */
+/** Two responsive rows for project/model and context/session usage. */
 
 import * as fs from "node:fs";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
 	DEFAULT_COMPACTION_SETTINGS,
 	type ExtensionAPI,
@@ -81,46 +72,21 @@ function getThinkingColor(level: string): ThemeColor {
 }
 
 function getContextColor(percent: number): ThemeColor {
-	if (percent >= 85) return "error";
-	if (percent >= 65) return "warning";
-	if (percent >= 40) return "mdLink";
-	return "success";
+	if (percent >= 95) return "error";
+	if (percent >= 85) return "warning";
+	return "accent";
 }
 
-function renderProgressBar(theme: Theme, percent: number | null, barWidth: number = 12): string {
-	const safePercent = percent === null ? 0 : Math.max(0, Math.min(100, percent));
-	const filledCount = percent === null ? 0 : Math.round((safePercent / 100) * barWidth);
-	const emptyCount = Math.max(0, barWidth - filledCount);
-	const barColor = getContextColor(safePercent);
-
-	const filled = filledCount > 0 ? theme.fg(barColor, "▰".repeat(filledCount)) : "";
-	const empty = emptyCount > 0 ? theme.fg("borderMuted", "▱".repeat(emptyCount)) : "";
-	return `${filled}${empty}`;
+function renderProgressBar(theme: Theme, percent: number, width: number, color: ThemeColor): string {
+	const filled = Math.min(width, Math.max(0, Math.round(percent * width / 100)));
+	return theme.fg(color, "━".repeat(filled)) + theme.fg("borderMuted", "─".repeat(width - filled));
 }
 
-function alignLeftRight(left: string, right: string, width: number, minGap: number = 2): string {
-	const leftW = visibleWidth(left);
-	const rightW = visibleWidth(right);
-
-	if (leftW + minGap + rightW <= width) {
-		const pad = " ".repeat(width - leftW - rightW);
-		return left + pad + right;
-	}
-
-	// If right fits when left is truncated or vice-versa: prioritize left, then truncate right
-	if (leftW >= width) {
-		return truncateToWidth(left, width, "…");
-	}
-
-	const availableForRight = width - leftW - minGap;
-	if (availableForRight > 4) {
-		const truncatedRight = truncateToWidth(right, availableForRight, "…");
-		const pad = " ".repeat(Math.max(1, width - leftW - visibleWidth(truncatedRight)));
-		return left + pad + truncatedRight;
-	}
-
-	return truncateToWidth(left, width, "…");
+function alignRow(left: string, right: string, width: number): string {
+	const padding = Math.max(0, width - visibleWidth(left) - visibleWidth(right));
+	return truncateToWidth(left + " ".repeat(padding) + right, width, "…");
 }
+
 
 function estimateTextTokens(text: string): number {
 	if (!text) return 0;
@@ -575,60 +541,49 @@ export default function prettyFooterExtension(pi: ExtensionAPI) {
 
 	function createFooterComponent(ctx: ExtensionContext, tui: TUI, theme: Theme, footerData: ReadonlyFooterDataProvider) {
 		const unsubBranch = footerData.onBranchChange(() => tui.requestRender());
+		let compactKey = "";
+		let threshold = 0;
 
 		return {
 			dispose: unsubBranch,
-			invalidate() {},
+			invalidate() { compactKey = ""; },
 			render(width: number): string[] {
 				if (width <= 0) return [];
 
-				const sepDot = theme.fg("borderMuted", " · ");
+				const margin = width >= 60 ? "  " : "";
+				const room = width - 2 * margin.length;
+				const dot = theme.fg("dim", " · ");
+				const fits = (left: string, right: string) => visibleWidth(left) + visibleWidth(right) + 2 <= room;
+				const row = (left: string, right: string) => margin + alignRow(left, right, room) + margin;
 
-				// ─── LINE 1: Location, Git Branch, Statuses (Left) | Model & Thinking (Right) ───
-				const cwdText = formatCwd(ctx.sessionManager.getCwd(), process.env.HOME || process.env.USERPROFILE);
-				const leftParts: string[] = [theme.fg("mdLink", `📁 ${cwdText}`)];
-
-				const branch = footerData.getGitBranch();
-				if (branch) {
-					leftParts.push(theme.fg("success", ` ${branch}`));
-				}
-
-				const sessionName = ctx.sessionManager.getSessionName();
-				if (sessionName) {
-					leftParts.push(theme.fg("warning", `🏷 ${sessionName}`));
-				}
-
-				const extStatuses = footerData.getExtensionStatuses();
-				if (extStatuses.size > 0) {
-					const statusItems = Array.from(extStatuses.entries())
-						.sort(([a], [b]) => a.localeCompare(b))
-						.map(([, text]) => sanitizeStatusText(text))
-						.filter(Boolean);
-					if (statusItems.length > 0) {
-						leftParts.push(statusItems.join(" "));
-					}
-				}
-
-				const line1Left = leftParts.join(sepDot);
-
+				// Reserve both ends first. Long paths and status labels must never push the model off screen.
+				const cwd = ctx.sessionManager.getCwd();
+				const path = formatCwd(cwd, process.env.HOME || process.env.USERPROFILE);
+				const project = basename(path) || path;
 				const model = ctx.model;
-				const modelId = model?.id || "no-model";
-				const providerPrefix =
-					footerData.getAvailableProviderCount() > 1 && model?.provider
-						? theme.fg("muted", `${model.provider}/`)
-						: "";
-				const modelBadge = `${theme.fg("accent", "◆")} ${providerPrefix}${theme.bold(theme.fg("accent", modelId))}`;
+				const id = model?.id || "no-model";
+				const shortId = id.split("/").pop() || id;
+				const level = pi.getThinkingLevel() || "off";
+				const thinking = model?.reasoning ? dot + theme.fg(getThinkingColor(level), level) : "";
+				const modelRoom = Math.max(1, room - Math.min(visibleWidth(project), Math.floor(room / 3)) - 2);
+				const suffix = visibleWidth(thinking) + 5 <= modelRoom ? thinking : "";
+				let right = theme.bold(theme.fg("accent", truncateToWidth(shortId, modelRoom - visibleWidth(suffix), "…"))) + suffix;
+				let left = theme.bold(truncateToWidth(project, Math.max(0, room - visibleWidth(right) - 2), "…"));
+				const branch = footerData.getGitBranch();
+				const session = ctx.sessionManager.getSessionName();
+				const statuses = Array.from(footerData.getExtensionStatuses()).sort(([a], [b]) => a.localeCompare(b));
+				for (const label of [branch ? theme.fg("muted", branch) : "", ...statuses.map(([, s]) => s), session && theme.fg("muted", session)]) {
+					if (!label) continue;
+					const candidate = left + dot + sanitizeStatusText(label);
+					if (fits(candidate, right)) left = candidate;
+				}
+				const provider = footerData.getAvailableProviderCount() > 1 && model?.provider ? model.provider + "/" : "";
+				const qualified = theme.fg("muted", provider + id.slice(0, -shortId.length)) + right;
+				if (fits(left, qualified)) right = qualified;
+				const parent = theme.fg("muted", path.slice(0, -project.length));
+				if (fits(parent + left, right)) left = parent + left;
+				const line1 = row(left, right);
 
-				const thinkingLevel = pi.getThinkingLevel() || "off";
-				const thinkingColor = getThinkingColor(thinkingLevel);
-				const thinkingBadge = model?.reasoning
-					? `${sepDot}${theme.fg(thinkingColor, `✦ ${thinkingLevel}`)}`
-					: "";
-
-				const line1Right = `${modelBadge}${thinkingBadge}`;
-				const line1 = alignLeftRight(line1Left, line1Right, width);
-
-				// ─── LINE 2: Context Progress Bar (Left) | Token, Cache & Cost Stats (Right) ───
 				const contextUsage = ctx.getContextUsage();
 				const contextWindow = contextUsage?.contextWindow ?? model?.contextWindow ?? 0;
 				const contextPercent = contextUsage?.percent ?? null;
@@ -638,60 +593,38 @@ export default function prettyFooterExtension(pi: ExtensionAPI) {
 						? Math.round((contextPercent / 100) * contextWindow)
 						: null);
 
-				const barWidth = width >= 100 ? 14 : width >= 75 ? 10 : 6;
-				const bar = renderProgressBar(theme, contextPercent, barWidth);
-				const pctColor = getContextColor(contextPercent ?? 0);
-				const pctStr =
-					contextPercent !== null
-						? theme.bold(theme.fg(pctColor, `${contextPercent.toFixed(1)}%`))
-						: theme.fg("muted", "0.0%");
-
-				const windowStr =
-					contextWindow > 0
-						? theme.fg(
-								"muted",
-								`(${contextTokens !== null ? formatTokens(contextTokens) : "0"}/${formatTokens(contextWindow)})`,
-							)
-						: "";
-
-				const line2Left = [
-					theme.fg("muted", "CTX"),
-					bar,
-					pctStr,
-					windowStr,
-				]
-					.filter(Boolean)
-					.join(" ");
+				// Read compaction settings once per model, never once per animation frame.
+				const key = JSON.stringify([cwd, model?.provider, id, contextWindow]);
+				if (key !== compactKey) {
+					const rule = resolveContextAutoCompactInfo(pi, cwd, contextWindow, model);
+					threshold = rule.enabled ? rule.triggerTokens : contextWindow;
+					compactKey = key;
+				}
+				const pct = contextPercent ?? (contextTokens !== null && contextWindow ? contextTokens * 100 / contextWindow : null);
+				const color = getContextColor(threshold && contextTokens !== null ? contextTokens * 100 / threshold : pct ?? 0);
+				const value = (n: number | null) => n === null ? "–" : formatTokens(n);
+				const percent = pct === null ? theme.fg("muted", "–") : theme.bold(theme.fg(color, `${Math.floor(pct)}%`));
+				const usage = contextWindow ? theme.fg("muted", `${value(contextTokens)}/${formatTokens(contextWindow)}`) : "";
+				const bar = pct !== null && room >= 40 ? renderProgressBar(theme, pct, room >= 90 ? 14 : room >= 60 ? 10 : 6, color) : "";
+				const label = theme.fg("muted", room >= 40 ? "Context" : "CTX");
+				left = [label, bar, percent, usage].filter(Boolean).join(" ");
+				if (visibleWidth(left) > room) left = [percent, usage].filter(Boolean).join(" ");
 
 				const stats = computeStats(ctx);
-				const metricParts: string[] = [];
-
-				metricParts.push(
-					`${theme.fg("success", "↑")}${theme.fg("text", formatTokens(stats.input))} ${theme.fg("accent", "↓")}${theme.fg("text", formatTokens(stats.output))}`,
-				);
-
-				if (stats.cacheRead > 0 || stats.cacheWrite > 0) {
-					const hitStr =
-						stats.latestCacheHitRate !== undefined
-							? theme.fg("success", ` ${stats.latestCacheHitRate.toFixed(0)}%`)
-							: "";
-					metricParts.push(
-						`${theme.fg("warning", "⚡")}${theme.fg("muted", `R${formatTokens(stats.cacheRead)}`)}${hitStr}`,
-					);
+				right = "";
+				const metrics = [
+					(stats.input || stats.output) && `↑${formatTokens(stats.input)} ↓${formatTokens(stats.output)}`,
+					stats.latestCacheHitRate !== undefined && `Cache ${stats.latestCacheHitRate.toFixed(0)}%`,
+					stats.cost > 0 && `$${stats.cost.toFixed(3)}`,
+					stats.cacheRead > 0 && `Read ${formatTokens(stats.cacheRead)}`,
+					stats.turns > 0 && `${stats.turns} turn${stats.turns > 1 ? "s" : ""}`,
+				];
+				for (const metric of metrics) {
+					if (!metric) continue;
+					const candidate = (right ? right + dot : "") + theme.fg("muted", metric);
+					if (fits(left, candidate)) right = candidate;
 				}
-
-				if (stats.cost > 0) {
-					metricParts.push(theme.fg("warning", `$${stats.cost.toFixed(3)}`));
-				}
-
-				if (stats.turns > 0) {
-					metricParts.push(theme.fg("muted", `${stats.turns} turn${stats.turns > 1 ? "s" : ""}`));
-				}
-
-				const line2Right = metricParts.join(sepDot);
-				const line2 = alignLeftRight(line2Left, line2Right, width);
-
-				return [line1, line2];
+				return [line1, row(left, right)];
 			},
 		};
 	}
@@ -743,17 +676,18 @@ export default function prettyFooterExtension(pi: ExtensionAPI) {
 
 			const buildLines = (theme: Theme, width: number): string[] => {
 				const barWidth = Math.max(20, Math.min(48, width - 10));
-				const pctColor = getContextColor(pct);
+				const pctColor = getContextColor(bd.autoCompactEnabled && bd.triggerTokens
+					? bd.usedTokens * 100 / bd.triggerTokens : pct);
 				const calibTag = bd.isCalibrated ? "API 精确校准" : "本地估算";
 				const cacheTag =
 					stats.latestCacheHitRate !== undefined
-						? ` · ⚡ Cache 命中 ${stats.latestCacheHitRate.toFixed(0)}%`
+						? ` · Cache 命中 ${stats.latestCacheHitRate.toFixed(0)}%`
 						: "";
 				const costTag = stats.cost > 0 ? ` · $${stats.cost.toFixed(3)}` : "";
 
 				const lines: string[] = [
 					truncateToWidth(
-						`${theme.bold(theme.fg("accent", "📊 Context Usage"))} ${theme.fg("muted", "—")} ${theme.fg("text", bd.modelLabel)}`,
+						`${theme.bold(theme.fg("accent", "Context Usage"))} ${theme.fg("muted", "—")} ${theme.fg("text", bd.modelLabel)}`,
 						width,
 					),
 					truncateToWidth(
