@@ -149,10 +149,10 @@ Project agents override user agents with the same name when `agentScope: "both"`
 
 | Agent | Purpose | Model | Tools |
 |-------|---------|-------|-------|
-| `scout` | Fast codebase recon | Haiku | read, grep, find, ls, bash |
-| `planner` | Implementation plans | Sonnet | read, grep, find, ls |
-| `reviewer` | Code review | Sonnet | read, grep, find, ls, bash |
-| `worker` | General-purpose | Sonnet | (all default) |
+| `scout` | Fast codebase recon | `fast` | read, grep, find, ls, bash, codemode |
+| `planner` | Implementation plans | Current session | read, grep, find, ls |
+| `reviewer` | Code review | Current session | read, grep, find, ls, bash |
+| `worker` | General-purpose | Current session | (all default) |
 
 ## Workflow Prompts
 
@@ -161,6 +161,18 @@ Project agents override user agents with the same name when `agentScope: "both"`
 | `/implement <query>` | scout → planner → worker |
 | `/scout-and-plan <query>` | scout → planner |
 | `/implement-and-review <query>` | worker → reviewer → worker |
+
+## Scout limits and usage
+
+Each scout gets a separate five-minute deadline and 50 assistant turns, including in parallel tasks and chains. Override either positive integer in the user or project `settings.json` file. Project values take precedence.
+
+```json
+{ "subagent": { "scout": { "timeoutSeconds": 300, "maxTurns": 50 } } }
+```
+
+Repeated sequences of identical tool names and arguments stop the scout after three passes for 1–7 turns, or two passes for 8–24 turns. A stopped scout returns an error and its latest available text. Other agents keep their existing limits.
+
+The session and footer include usage reported by children. The footer keeps the main conversation's turn count and latest cache hit rate.
 
 ## Error Handling
 

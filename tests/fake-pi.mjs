@@ -1,0 +1,27 @@
+// Minimal Pi JSON stream for subprocess tests. No model, provider or network needed.
+const task = process.argv.at(-1);
+const arg = flag => process.argv[process.argv.indexOf(flag) + 1];
+const usage = { input: 7, output: 3, cacheRead: 0, cacheWrite: 0, totalTokens: 10,
+	cost: { input: 0.01, output: 0.02, cacheRead: 0, cacheWrite: 0, total: 0.03 } };
+function emit(event) {
+	process.stdout.write(JSON.stringify(event) + "\n");
+}
+function message(i, tools) {
+	const content = [{ type: "text", text: task === "Task: model" ? `${arg("--model")} ${arg("--thinking")}` : `result ${i}` }];
+	if (tools) content.push({ type: "toolCall", id: String(i), name: "read", arguments: { path: "file" } });
+	emit({ type: "message_end", message: { role: "assistant", provider: "fixture", model: "child", usage,
+		content, stopReason: tools ? "toolUse" : "stop" } });
+}
+// Avoid leaking a process if a regression breaks both termination paths.
+setTimeout(() => process.exit(1), 15000).unref();
+if (task === "Task: hang") {
+	process.on("SIGTERM", () => {});
+	setInterval(() => {}, 1000);
+} else if (task === "Task: repeat") {
+	for (let i = 1; i <= 3; i++) message(i, true);
+	setInterval(() => {}, 1000);
+} else {
+	message(1, true);
+	message(2, false);
+	emit({ type: "entry_appended", entry: { type: "usage", provider: "fixture", model: "nested", usage } });
+}

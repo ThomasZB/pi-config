@@ -54,7 +54,7 @@ import {
 	Container,
 	type EditorTheme,
 	Markdown,
-	type MouseEvent,
+	type TuiMouseEvent,
 	ScrollView,
 	Spacer,
 	sliceByColumn,
@@ -646,7 +646,7 @@ class InteractiveThinkingBlock implements Component {
 		return lines;
 	}
 
-	handleMouse(event: MouseEvent) {
+	handleMouse(event: TuiMouseEvent) {
 		if (event.type === "move") {
 			const changed = claimHover(this.host, this.runIndex);
 			return { handled: true, render: changed };
@@ -719,7 +719,7 @@ function installCompactThinkingRenderer(): void {
 		}
 	};
 
-	proto.updateContent = function (message: any, isStreaming = this.isStreaming) {
+	proto.updateContent = function (this: typeof proto, message: any, isStreaming = this.isStreaming) {
 		if (!compactToolsEnabled) {
 			return origUpdateContent.call(this, message, isStreaming);
 		}
@@ -890,11 +890,13 @@ function extractCodemodeFileOps(toolComp: any): Array<{ type: "edit" | "write"; 
 	return ops;
 }
 
+const componentParents = new WeakMap<object, Container>();
+
 function isFileModificationTool(toolComp: any): boolean {
-	if (!(toolComp instanceof ToolExecutionComponent) || toolComp.hideComponent) {
+	if (!(toolComp instanceof ToolExecutionComponent) || toolComp["hideComponent"]) {
 		return false;
 	}
-	const name = String(toolComp.toolName || "");
+	const name = toolComp["toolName"];
 	if (name === "edit" || name === "write") {
 		return true;
 	}
@@ -909,7 +911,7 @@ function getConsecutiveToolGroup(toolComp: any): any[] {
 		return [toolComp];
 	}
 
-	const parent = toolComp.__parentContainer;
+	const parent = componentParents.get(toolComp);
 	if (!parent || !Array.isArray(parent.children)) {
 		return [toolComp];
 	}
@@ -922,7 +924,7 @@ function getConsecutiveToolGroup(toolComp: any): any[] {
 
 	const isTransparentIntermediate = (c: any): boolean => {
 		if (c instanceof ToolExecutionComponent) {
-			return !c.hideComponent && !isFileModificationTool(c);
+			return !c["hideComponent"] && !isFileModificationTool(c);
 		}
 		if (c instanceof AssistantMessageComponent) {
 			return !isAssistantShowingAnything(c);
@@ -957,13 +959,13 @@ function getConsecutiveToolGroup(toolComp: any): any[] {
 function isToolGroupStillActiveInTurn(lastTool: any): boolean {
 	const st = getGlobalState();
 	if (!st.agentBusy) return false;
-	const parent = lastTool?.__parentContainer;
+	const parent = componentParents.get(lastTool);
 	if (!parent || !Array.isArray(parent.children)) return false;
 	const idx = parent.children.indexOf(lastTool);
 	if (idx === -1) return false;
 	for (let i = idx + 1; i < parent.children.length; i++) {
 		const child = parent.children[i];
-		if (child instanceof ToolExecutionComponent && !child.hideComponent) {
+		if (child instanceof ToolExecutionComponent && !child["hideComponent"]) {
 			return false;
 		}
 		if (child instanceof AssistantMessageComponent) {
@@ -1676,7 +1678,7 @@ function installGroupedToolRenderer(): void {
 			!(this instanceof AssistantMessageComponent) &&
 			(component instanceof ToolExecutionComponent || component instanceof AssistantMessageComponent)
 		) {
-			component.__parentContainer = this;
+			componentParents.set(component, this);
 		}
 		return origAddChild.call(this, component);
 	};
@@ -1689,14 +1691,14 @@ function installGroupedToolRenderer(): void {
 		) {
 			for (const child of this.children) {
 				if (child instanceof ToolExecutionComponent || child instanceof AssistantMessageComponent) {
-					child.__parentContainer = this;
+					componentParents.set(child, this);
 				}
 			}
 		}
 		return origContainerRender.call(this, width);
 	};
 
-	containerProto.handleMouse = function (event: MouseEvent) {
+	containerProto.handleMouse = function (event: TuiMouseEvent) {
 		const st = getGlobalState();
 		if (event.type === "move") {
 			const moveKey = `${event.screenX},${event.screenY}`;
@@ -1727,7 +1729,7 @@ function installGroupedToolRenderer(): void {
 
 	// Also clear hover when moving into empty ScrollView viewport space below the messages
 	const scrollProto = ScrollView.prototype as any;
-	scrollProto.handleMouse = function (event: MouseEvent) {
+	scrollProto.handleMouse = function (event: TuiMouseEvent) {
 		const st = getGlobalState();
 		if (event.type === "move" && st.hoverTarget !== null && !st.targetClaimedOnMove) {
 			st.hoverTarget = null;
@@ -1764,7 +1766,7 @@ function installGroupedToolRenderer(): void {
 	};
 
 	toolProto.setExpanded = function (expanded: boolean) {
-		const wasInChat = Boolean(this.__parentContainer);
+		const wasInChat = componentParents.has(this);
 		this.__itemExpanded = expanded;
 		if (wasInChat) {
 			this.__fileViewMode = expanded ? "expanded" : "thumbnail";
@@ -1997,7 +1999,7 @@ function installGroupedToolRenderer(): void {
 		return lines;
 	};
 
-	toolProto.handleMouse = function (event: MouseEvent) {
+	toolProto.handleMouse = function (event: TuiMouseEvent) {
 		if (!compactToolsEnabled) {
 			return origToolMouse.call(this, event);
 		}
@@ -2073,6 +2075,9 @@ class ArrowPromptEditor extends CustomEditor {
 	constructor(tui: TUI, editorTheme: EditorTheme, keybindings: KeybindingsManager, getAppTheme: () => Theme) {
 		super(tui, editorTheme, keybindings, { paddingX: 0, embedWorkingStatus: true });
 		this.getAppTheme = getAppTheme;
+		// Pi calls its private paste handler for bracketed terminal pastes.
+		const nativePaste = this["handlePaste"].bind(this);
+		this["handlePaste"] = (text: string) => this.handleSmartPaste(text, nativePaste);
 		setActiveTui(tui);
 		getGlobalState().activeEditor = this;
 	}
@@ -2196,7 +2201,7 @@ class ArrowPromptEditor extends CustomEditor {
 		return "collapsed";
 	}
 
-	override handlePaste(pastedText: string): void {
+	private handleSmartPaste(pastedText: string, nativePaste: (text: string) => void): void {
 		const decodedText = pastedText.replace(/\x1b\[(\d+);5u/g, (match, code) => {
 			const cp = Number(code);
 			if (cp >= 97 && cp <= 122) return String.fromCharCode(cp - 96);
@@ -2245,14 +2250,14 @@ class ArrowPromptEditor extends CustomEditor {
 			return;
 		}
 
-		super.handlePaste(pastedText);
+		nativePaste(pastedText);
 	}
 
 	override insertTextAtCursor(text: string): void {
 		if (!this.suppressSmartInsert && text) {
 			const lineCount = text.split(/\r?\n/).length;
 			if (lineCount > PASTE_COLLAPSE_MIN_LINES || text.length > PASTE_COLLAPSE_MIN_CHARS) {
-				this.handlePaste(text);
+				this["handlePaste"](text);
 				return;
 			}
 		}
@@ -2313,7 +2318,7 @@ class ArrowPromptEditor extends CustomEditor {
 		return `${leftPart}${this.borderColor("─".repeat(padCount))}${rightSegment}`;
 	}
 
-	override render(width: number): readonly string[] {
+	override render(width: number): string[] {
 		if (width <= PROMPT_PREFIX_WIDTH + 2) {
 			return super.render(width);
 		}
@@ -2409,7 +2414,7 @@ class ArrowPromptEditor extends CustomEditor {
 		return false;
 	}
 
-	override handleMouse(event: MouseEvent) {
+	override handleMouse(event: TuiMouseEvent) {
 		const innerX = Math.max(0, event.x - PROMPT_PREFIX_WIDTH);
 		const innerWidth = Math.max(4, event.width - PROMPT_PREFIX_WIDTH);
 
@@ -2562,7 +2567,7 @@ function installCollapsibleUserMessageRenderer(): void {
 		return lines;
 	};
 
-	userProto.handleMouse = function (event: MouseEvent) {
+	userProto.handleMouse = function (event: TuiMouseEvent) {
 		if (!compactToolsEnabled) {
 			return origUserMouse ? origUserMouse.call(this, event) : undefined;
 		}
@@ -2727,7 +2732,7 @@ function installFullHistoryPreserver() {
 		return [topRule, headerLine, sepLine, ...bodyLines, bottomRule];
 	};
 
-	compProto.handleMouse = function (event: MouseEvent) {
+	compProto.handleMouse = function (event: TuiMouseEvent) {
 		if (event.type === "move") {
 			const changed = claimHover(this, event.y);
 			return { handled: true, render: changed };

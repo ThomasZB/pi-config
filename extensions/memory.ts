@@ -14,7 +14,6 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { StringEnum } from "@earendil-works/pi-ai";
 import {
 	type ExtensionAPI,
 	getAgentDir,
@@ -39,12 +38,14 @@ interface MemoryDetails {
 }
 
 const MemoryParams = Type.Object({
-	action: StringEnum(["list", "add", "remove", "replace", "rewrite"] as const, {
+	action: Type.Enum(["list", "add", "remove", "replace", "rewrite"] as const, {
+		type: "string",
 		description:
 			"Operation: list (read memory), add (append one bullet), remove (delete one matching line), replace (replace one matching line using match + content), rewrite (overwrite entire memory file; requires list first when non-empty)",
 	}),
 	scope: Type.Optional(
-		StringEnum(["project", "global"] as const, {
+		Type.Enum(["project", "global"] as const, {
+			type: "string",
 			description: 'Memory scope: "project" (.pi/MEMORY.md, default) or "global" (~/.pi/agent/MEMORY.md)',
 			default: "project",
 		}),
@@ -278,30 +279,22 @@ export default function memoryExtension(pi: ExtensionAPI) {
 							} satisfies MemoryDetails,
 						};
 					}
-					let outcome:
-						| { kind: "missing" }
-						| { kind: "none" }
-						| { kind: "ambiguous"; count: number; preview: string }
-						| { kind: "removed"; removedLine: string; updated: string } = { kind: "missing" };
-					await withFileMutationQueue(filePath, async () => {
+					const outcome = await withFileMutationQueue(filePath, async () => {
 						const existing = readMemoryFile(filePath);
 						if (!existing) {
-							outcome = { kind: "missing" };
-							return;
+							return { kind: "missing" } as const;
 						}
 						const lines = existing.split("\n");
 						const matchedIndices = findMatchingLineIndices(lines, needle);
 						if (matchedIndices.length === 0) {
-							outcome = { kind: "none" };
-							return;
+							return { kind: "none" } as const;
 						}
 						if (matchedIndices.length > 1) {
-							outcome = {
+							return {
 								kind: "ambiguous",
 								count: matchedIndices.length,
 								preview: formatMatchedPreview(lines, matchedIndices),
-							};
-							return;
+							} as const;
 						}
 						const targetIndex = matchedIndices[0];
 						const removedLine = lines[targetIndex];
@@ -310,7 +303,7 @@ export default function memoryExtension(pi: ExtensionAPI) {
 							.join("\n")
 							.trim();
 						await writeMemoryFileUnlocked(filePath, updated);
-						outcome = { kind: "removed", removedLine, updated };
+						return { kind: "removed", removedLine, updated } as const;
 					});
 
 					if (outcome.kind === "missing") {
@@ -397,30 +390,22 @@ export default function memoryExtension(pi: ExtensionAPI) {
 							} satisfies MemoryDetails,
 						};
 					}
-					let outcome:
-						| { kind: "missing" }
-						| { kind: "none" }
-						| { kind: "ambiguous"; count: number; preview: string }
-						| { kind: "replaced"; oldLine: string; newLine: string; updated: string } = { kind: "missing" };
-					await withFileMutationQueue(filePath, async () => {
+					const outcome = await withFileMutationQueue(filePath, async () => {
 						const existing = readMemoryFile(filePath);
 						if (!existing) {
-							outcome = { kind: "missing" };
-							return;
+							return { kind: "missing" } as const;
 						}
 						const lines = existing.split("\n");
 						const matchedIndices = findMatchingLineIndices(lines, needle);
 						if (matchedIndices.length === 0) {
-							outcome = { kind: "none" };
-							return;
+							return { kind: "none" } as const;
 						}
 						if (matchedIndices.length > 1) {
-							outcome = {
+							return {
 								kind: "ambiguous",
 								count: matchedIndices.length,
 								preview: formatMatchedPreview(lines, matchedIndices),
-							};
-							return;
+							} as const;
 						}
 						const targetIndex = matchedIndices[0];
 						const oldLine = lines[targetIndex];
@@ -428,7 +413,7 @@ export default function memoryExtension(pi: ExtensionAPI) {
 						lines[targetIndex] = newLine;
 						const updated = lines.join("\n").trim();
 						await writeMemoryFileUnlocked(filePath, updated);
-						outcome = { kind: "replaced", oldLine, newLine, updated };
+						return { kind: "replaced", oldLine, newLine, updated } as const;
 					});
 
 					if (outcome.kind === "missing") {

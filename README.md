@@ -81,6 +81,8 @@
 - **`scout` (Explore) 轻量探索子 Agent**：
   - 当主模型需要跨多文件搜索或理清未知调用链时，自动派发给 `scout` 在隔离上下文中探索（支持多任务并行 `tasks`），主对话只接收几百 Token 的 `{文件 + 行号 + 核心签名}` 浓缩结论
   - 子进程自动以极速模式启动（`--no-extensions --no-mcp --no-context-files`），并内置 `codemode` 支持单轮批量检索
+  - 每个 `scout` 默认最多运行 300 秒、50 轮。连续重复相同工具和参数时会提前结束，返回原因和已有文字。可在 `settings.json` 中设置 `subagent.scout.timeoutSeconds` 和 `subagent.scout.maxTurns`，详见 [示例配置](settings.example.json)。
+  - 主会话和状态栏统计子代理上报的用量和费用。状态栏的对话轮数和最近一次缓存命中率只计算主会话。
 
 ---
 
@@ -145,6 +147,10 @@ pi install git+https://github.com/ThomasZB/pi-config.git
 ```
 
 ---
+
+## 插件回归测试
+
+使用 Node.js 22.18+ 和 Pi 本地安装的依赖，运行 `bash tests/verify.sh`。也可以指定已安装的版本，例如 `bash tests/verify.sh 1.10.0`。脚本在临时目录中运行，使用模拟子进程，不调用模型。找到 `tsc` 时会先做严格类型检查，也可用 `TSC_BIN` 指定编译器路径。
 
 ## ⌨️ 常用快捷命令速查
 

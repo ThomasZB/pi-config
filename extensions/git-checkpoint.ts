@@ -53,7 +53,7 @@ export default function (pi: ExtensionAPI) {
 		}
 	});
 
-	pi.on("session_switch", async () => {
+	pi.on("session_start", async () => {
 		checkpoints.clear();
 	});
 

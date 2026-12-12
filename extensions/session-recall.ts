@@ -41,7 +41,7 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { type Api, type Model, StringEnum } from "@earendil-works/pi-ai";
+import { type Api, clampThinkingLevel, type Model } from "@earendil-works/pi-ai";
 import {
 	type ExtensionAPI,
 	type ExtensionContext,
@@ -1081,7 +1081,7 @@ function optimizeSuffixCacheRoi(
  * Ask `fastModel` to inspect a compact Workspace Tab-Bar summary of open tool windows and
  * decide which windows are noisy/expired vs needed for the user's current request.
  */
-async function selectWindowsWithFastModel(
+export async function selectWindowsWithFastModel(
 	judgeModel: Model<Api>,
 	ctx: ExtensionContext,
 	candidates: CandidateWindow[],
@@ -1156,6 +1156,7 @@ async function selectWindowsWithFastModel(
 			windowCards.join("\n\n"),
 		].join("\n");
 
+		const level = clampThinkingLevel(judgeModel, "off");
 		const response = await ctx.modelRegistry
 			.streamSimple(
 				judgeModel,
@@ -1170,7 +1171,7 @@ async function selectWindowsWithFastModel(
 					],
 				},
 				{
-					reasoning: "off",
+					...(level === "off" ? {} : { reasoning: level }),
 					maxTokens: 400,
 					signal: controller.signal,
 				},
@@ -1922,12 +1923,14 @@ export default function sessionRecallExtension(pi: ExtensionAPI): void {
 			"To save context tokens, prefer `action: \"search\"` first to pinpoint the `#seq` number, then `action: \"read\"` only that specific `#seq`. Never re-read the same `#seq` if its content is already in active context.",
 		],
 		parameters: Type.Object({
-			action: StringEnum(["outline", "search", "read", "list_sessions"] as const, {
+			action: Type.Enum(["outline", "search", "read", "list_sessions"] as const, {
+				type: "string",
 				description:
 					"Operation: 'outline' (list message timeline #1..#N), 'search' (keyword/regex search across messages), 'read' (read full raw text of message #seq), or 'list_sessions' (list recent sessions in this project)",
 			}),
 			scope: Type.Optional(
-				StringEnum(["compacted", "current", "project"] as const, {
+				Type.Enum(["compacted", "current", "project"] as const, {
+					type: "string",
 					description:
 						"Search/outline scope: 'compacted' (only compacted-away entries in current session), 'current' (entire current session), or 'project' (across all sessions in this project directory). Default: 'compacted' if current session is compacted, otherwise 'current'.",
 				}),

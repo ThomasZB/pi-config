@@ -18,7 +18,6 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentToolResult, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Api, Message, Model } from "@earendil-works/pi-ai";
-import { StringEnum } from "@earendil-works/pi-ai";
 import {
 	CONFIG_DIR_NAME,
 	type ExtensionAPI,
@@ -31,6 +30,7 @@ import {
 import { Container, Markdown, Spacer, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { type AgentConfig, type AgentScope, discoverAgents } from "./agents.ts";
+import { createScoutGuard, type ScoutLimits } from "./scout-guard.ts";
 
 const MAX_PARALLEL_TASKS = 8;
 const MAX_CONCURRENCY = 4;
@@ -53,6 +53,7 @@ interface RawSubagentSettings {
 	};
 	subagent?: {
 		scoutModel?: string | string[];
+		scout?: Partial<ScoutLimits>;
 		models?: Record<string, string | string[]>;
 	};
 }
@@ -185,8 +186,7 @@ async function resolveAgentExecutionConfig(
 	ctx: ExtensionContext,
 	dispatchDefaults: DispatchDefaults,
 ): Promise<{ model?: string; thinkingLevel?: ThinkingLevel }> {
-	const projectSettings = readJsonSettings(path.join(ctx.cwd, ".pi", "settings.json"));
-	const globalSettings = readJsonSettings(path.join(getAgentDir(), "settings.json"));
+	const { projectSettings, globalSettings } = dispatchDefaults;
 
 	const rawModel = agent.model?.trim();
 	const isFastAlias =
@@ -528,6 +528,9 @@ function getPiInvocation(args: string[]): { command: string; args: string[] } {
 type OnUpdateCallback = (partial: AgentToolResult<SubagentDetails>) => void;
 
 interface DispatchDefaults {
+	projectSettings?: RawSubagentSettings;
+	globalSettings?: RawSubagentSettings;
+	appendUsage: ExtensionAPI["appendUsage"];
 	model?: string;
 	thinkingLevel?: ThinkingLevel;
 	ctx: ExtensionContext;
@@ -545,6 +548,7 @@ async function runSingleAgent(
 	onUpdate: OnUpdateCallback | undefined,
 	makeDetails: (results: SingleResult[]) => SubagentDetails,
 ): Promise<SingleResult> {
+	signal?.throwIfAborted();
 	const agent = agents.find((a) => a.name === agentName);
 
 	if (!agent) {
@@ -588,6 +592,10 @@ async function runSingleAgent(
 		args.push("--no-context-files");
 	}
 
+	const guard = agentName === "scout" ? createScoutGuard({
+		...dispatchDefaults.globalSettings?.subagent?.scout,
+		...dispatchDefaults.projectSettings?.subagent?.scout,
+	}) : undefined;
 	let tmpPromptDir: string | null = null;
 	let tmpPromptPath: string | null = null;
 
@@ -613,15 +621,19 @@ async function runSingleAgent(
 	};
 
 	try {
-		if (agent.systemPrompt.trim()) {
-			const tmp = await writePromptToTempFile(agent.name, agent.systemPrompt);
+		const prompt = guard
+			? agent.systemPrompt + `\nFinish within ${guard.maxTurns} turns and ${guard.timeoutSeconds}s. Return partial findings early if needed. Do not repeat searches.`
+			: agent.systemPrompt;
+		if (prompt.trim()) {
+			const tmp = await writePromptToTempFile(agent.name, prompt);
 			tmpPromptDir = tmp.dir;
 			tmpPromptPath = tmp.filePath;
 			args.push("--append-system-prompt", tmpPromptPath);
 		}
 
 		args.push(`Task: ${task}`);
-		let wasAborted = false;
+		signal?.throwIfAborted();
+		let limitReason: string | undefined;
 
 		const exitCode = await new Promise<number>((resolve) => {
 			const invocation = getPiInvocation(args);
@@ -631,6 +643,24 @@ async function runSingleAgent(
 				stdio: ["ignore", "pipe", "pipe"],
 			});
 			let buffer = "";
+			let killTimer: ReturnType<typeof setTimeout> | undefined;
+			const terminate = () => {
+				if (killTimer) return;
+				proc.kill("SIGTERM");
+				killTimer = setTimeout(() => {
+					// proc.killed only indicates signal delivery, even for an ignored SIGTERM.
+					if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGKILL");
+					proc.stdout.destroy();
+					proc.stderr.destroy();
+				}, 5000);
+			};
+			const stopAtLimit = (reason: string) => {
+				limitReason ??= reason;
+				terminate();
+			};
+			const deadline = guard && setTimeout(() => {
+				stopAtLimit(`Scout timed out after ${guard.timeoutSeconds}s.`);
+			}, guard.timeoutSeconds * 1000);
 
 			const processLine = (line: string) => {
 				if (!line.trim()) return;
@@ -641,6 +671,10 @@ async function runSingleAgent(
 					return;
 				}
 
+				if (event.type === "entry_appended" && event.entry?.type === "usage") {
+					const { provider, model, usage } = event.entry;
+					dispatchDefaults.appendUsage({ kind: "subagent", note: agentName, provider, model, usage });
+				}
 				if (event.type === "message_end" && event.message) {
 					const msg = event.message as Message;
 					currentResult.messages.push(msg);
@@ -655,10 +689,17 @@ async function runSingleAgent(
 							currentResult.usage.cacheWrite += usage.cacheWrite || 0;
 							currentResult.usage.cost += usage.cost?.total || 0;
 							currentResult.usage.contextTokens = usage.totalTokens || 0;
+							if (msg.provider && msg.model) {
+								dispatchDefaults.appendUsage({
+									kind: "subagent", note: agentName, provider: msg.provider, model: msg.model, usage,
+								});
+							}
 						}
 						if (!currentResult.model && msg.model) currentResult.model = msg.model;
 						if (msg.stopReason) currentResult.stopReason = msg.stopReason;
-						if (msg.errorMessage) currentResult.errorMessage = msg.errorMessage;
+						currentResult.errorMessage = msg.errorMessage;
+						const reason = guard?.check(msg, currentResult.usage.turns);
+						if (reason) stopAtLimit(reason);
 					}
 					emitUpdate();
 				}
@@ -669,41 +710,37 @@ async function runSingleAgent(
 				}
 			};
 
-			proc.stdout.on("data", (data) => {
-				buffer += data.toString();
-				const lines = buffer.split("\n");
+			proc.stdout.setEncoding("utf8").on("data", (data: string) => {
+				const lines = data.split("\n");
+				lines[0] = buffer + lines[0];
 				buffer = lines.pop() || "";
 				for (const line of lines) processLine(line);
 			});
-
-			proc.stderr.on("data", (data) => {
-				currentResult.stderr += data.toString();
+			proc.stderr.setEncoding("utf8").on("data", (data: string) => {
+				currentResult.stderr += data;
 			});
-
-			proc.on("close", (code) => {
+			proc.on("error", (error) => {
+				currentResult.errorMessage = error.message;
+			});
+			proc.on("close", (code, killedBy) => {
 				if (buffer.trim()) processLine(buffer);
-				resolve(code ?? 0);
+				clearTimeout(deadline);
+				clearTimeout(killTimer);
+				signal?.removeEventListener("abort", terminate);
+				if (killedBy) currentResult.errorMessage ??= `Subagent terminated by ${killedBy}`;
+				resolve(code ?? 1);
 			});
-
-			proc.on("error", () => {
-				resolve(1);
-			});
-
-			if (signal) {
-				const killProc = () => {
-					wasAborted = true;
-					proc.kill("SIGTERM");
-					setTimeout(() => {
-						if (!proc.killed) proc.kill("SIGKILL");
-					}, 5000);
-				};
-				if (signal.aborted) killProc();
-				else signal.addEventListener("abort", killProc, { once: true });
-			}
+			signal?.addEventListener("abort", terminate, { once: true });
 		});
 
+		signal?.throwIfAborted();
 		currentResult.exitCode = exitCode;
-		if (wasAborted) throw new Error("Subagent was aborted");
+		if (limitReason) {
+			currentResult.exitCode = 1;
+			currentResult.stopReason = "error";
+			const partial = getFinalOutput(currentResult.messages);
+			currentResult.errorMessage = limitReason + (partial ? `\nPartial output: ${partial}` : "");
+		}
 		return currentResult;
 	} finally {
 		if (tmpPromptPath)
@@ -733,7 +770,8 @@ const ChainItem = Type.Object({
 	cwd: Type.Optional(Type.String({ description: "Working directory for the agent process" })),
 });
 
-const AgentScopeSchema = StringEnum(["user", "project", "both"] as const, {
+const AgentScopeSchema = Type.Enum(["user", "project", "both"] as const, {
+	type: "string",
 	description: 'Which agent directories to use. Default: "user". Use "both" to include project-local agents.',
 	default: "user",
 });
@@ -773,6 +811,9 @@ export default function (pi: ExtensionAPI) {
 		async execute(_toolCallId, params, signal, onUpdate, ctx) {
 			const agentScope: AgentScope = params.agentScope ?? "user";
 			const dispatchDefaults: DispatchDefaults = {
+				projectSettings: readJsonSettings(path.join(ctx.cwd, ".pi", "settings.json")),
+				globalSettings: readJsonSettings(path.join(getAgentDir(), "settings.json")),
+				appendUsage: (record) => pi.appendUsage(record),
 				model: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
 				thinkingLevel: ctx.thinkingLevel,
 				ctx,

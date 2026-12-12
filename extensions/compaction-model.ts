@@ -56,7 +56,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
-import type { Api, Model } from "@earendil-works/pi-ai";
+import type { Api, Model, ProviderHeaders } from "@earendil-works/pi-ai";
 import {
 	buildSessionProjection,
 	compact,
@@ -613,6 +613,12 @@ function findCandidateModel(
 	return undefined;
 }
 
+// Pi's compaction declarations narrow headers to strings. The runtime forwards
+// them unchanged to pi-ai, where null removes an inherited provider header.
+function compactionHeaders(headers?: ProviderHeaders): Record<string, string> | undefined {
+	return headers as Record<string, string> | undefined;
+}
+
 /**
  * Resolve the actual model + auth to use for summarization.
  * Falls back to the active session model so semantic compaction guidelines still apply
@@ -645,7 +651,7 @@ async function resolveCompactionTarget(
 		return {
 			model: requestModel,
 			apiKey: auth.apiKey,
-			headers: auth.headers,
+			headers: compactionHeaders(auth.headers),
 			env: auth.env,
 			thinkingLevel: effectiveThinking,
 			source: config.source,
@@ -681,7 +687,7 @@ async function resolveCompactionTarget(
 		return {
 			model: requestModel,
 			apiKey: auth.apiKey,
-			headers: auth.headers,
+			headers: compactionHeaders(auth.headers),
 			env: auth.env,
 			thinkingLevel: targetThinking,
 			source: config.source,
@@ -1400,7 +1406,7 @@ export default function compactionModelExtension(pi: ExtensionAPI): void {
 					plan.preparation,
 					fallbackModel,
 					fallbackAuth.apiKey,
-					fallbackAuth.headers,
+					compactionHeaders(fallbackAuth.headers),
 					instructions,
 					ctx.signal,
 					pi.getThinkingLevel(),

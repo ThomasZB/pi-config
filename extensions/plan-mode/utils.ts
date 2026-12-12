@@ -107,41 +107,24 @@ export interface TodoItem {
 }
 
 export function cleanStepText(text: string): string {
-	let cleaned = text
-		.replace(/\*{1,2}([^*]+)\*{1,2}/g, "$1") // Remove bold/italic
-		.replace(/`([^`]+)`/g, "$1") // Remove code
-		.replace(
-			/^(Use|Run|Execute|Create|Write|Read|Check|Verify|Update|Modify|Add|Remove|Delete|Install)\s+(the\s+)?/i,
-			"",
-		)
-		.replace(/\s+/g, " ")
-		.trim();
-
-	if (cleaned.length > 0) {
-		cleaned = cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
-	}
-	if (cleaned.length > 50) {
-		cleaned = `${cleaned.slice(0, 47)}...`;
-	}
-	return cleaned;
+	// Strip only wrapping emphasis. Asterisks inside commands and globs are significant.
+	return text.trim().replace(/^(\*{1,2})(.+)\1$/, "$2");
 }
 
 export function extractTodoItems(message: string): TodoItem[] {
 	const items: TodoItem[] = [];
-	const headerMatch = message.match(/\*{0,2}Plan:\*{0,2}\s*\n/i);
-	if (!headerMatch) return items;
-
-	const planSection = message.slice(message.indexOf(headerMatch[0]) + headerMatch[0].length);
-	const numberedPattern = /^\s*(\d+)[.)]\s+\*{0,2}([^*\n]+)/gm;
+	const headers = [...message.matchAll(/^[\t ]*(?:#{1,6}[\t ]+)?\*{0,2}Plan:\*{0,2}[\t ]*\r?\n/gim)];
+	if (headers.length === 0) return items;
+	const lastHeader = headers[headers.length - 1];
+	const planSection = message.slice((lastHeader.index ?? 0) + lastHeader[0].length);
+	// Full-line capture: step titles may contain bold/italic/backticks ("1. **Step** \`x\` …").
+	const numberedPattern = /^[\t ]*(\d+)[.)][\t ]+(.+)$/gm;
 
 	for (const match of planSection.matchAll(numberedPattern)) {
-		const text = match[2]
-			.trim()
-			.replace(/\*{1,2}$/, "")
-			.trim();
-		if (text.length > 5 && !text.startsWith("`") && !text.startsWith("/") && !text.startsWith("-")) {
+		const text = match[2].trim();
+		if (text.length > 0 && !text.startsWith("/") && !text.startsWith("-")) {
 			const cleaned = cleanStepText(text);
-			if (cleaned.length > 3) {
+			if (cleaned.length > 0) {
 				items.push({ step: items.length + 1, text: cleaned, completed: false });
 			}
 		}
@@ -151,18 +134,38 @@ export function extractTodoItems(message: string): TodoItem[] {
 
 export function extractDoneSteps(message: string): number[] {
 	const steps: number[] = [];
-	for (const match of message.matchAll(/\[DONE:(\d+)\]/gi)) {
-		const step = Number(match[1]);
-		if (Number.isFinite(step)) steps.push(step);
+	// Canonical and bracket variants: [DONE:1], [DONE: 1], [DONE 1], [Done:1]
+	for (const match of message.matchAll(/\[DONE\s*:?\s*(\d+)\]/gi)) {
+		steps.push(Number(match[1]));
 	}
-	return steps;
+	// "Done: 1" without brackets
+	for (const match of message.matchAll(/\bDone\s*:\s*(\d+)\b/gi)) {
+		steps.push(Number(match[1]));
+	}
+	// "Step 1 done", "Step 2 is complete", "Step 3 finished" — adjacency-anchored,
+	// so "Step 9 is not done" / "Step 9 incomplete" never match.
+	for (const match of message.matchAll(/\bStep\s*(\d+)\s+(?:is\s+)?(?:done|complete|completed|finished)\b/gi)) {
+		steps.push(Number(match[1]));
+	}
+	return [...new Set(steps)];
 }
 
 export function markCompletedSteps(text: string, items: TodoItem[]): number {
 	const doneSteps = extractDoneSteps(text);
+	let marked = 0;
 	for (const step of doneSteps) {
-		const item = items.find((t) => t.step === step);
-		if (item) item.completed = true;
+		const item = items.find((t) => t.step === step && !t.completed);
+		if (item) {
+			item.completed = true;
+			marked++;
+		}
 	}
-	return doneSteps.length;
+	return marked;
+}
+
+// Accept an explicit completion statement, never a conditional or negated phrase.
+export function allStepsComplete(message: string): boolean {
+	return /^(?:(?:all|every)\s+steps?\s+(?:(?:are|is)\s+)?|(?:the\s+)?plan\s+(?:is\s+)?)(?:done|complete|completed|finished)[.!。！]?$/i.test(
+		message.trim().split(/\r?\n/).at(-1)?.trim() ?? "",
+	);
 }

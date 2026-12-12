@@ -11,7 +11,6 @@
 
 import * as fs from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
-import type { AssistantMessage } from "@earendil-works/pi-ai";
 import {
 	DEFAULT_COMPACTION_SETTINGS,
 	type ExtensionAPI,
@@ -539,22 +538,24 @@ export default function prettyFooterExtension(pi: ExtensionAPI) {
 		let latestCacheHitRate: number | undefined;
 
 		for (const entry of entries) {
-			if (entry.type === "message" && entry.message.role === "assistant") {
-				const m = entry.message as AssistantMessage;
-				turns += 1;
-				if (m.usage) {
-					input += m.usage.input || 0;
-					output += m.usage.output || 0;
-					cacheRead += m.usage.cacheRead || 0;
-					cacheWrite += m.usage.cacheWrite || 0;
-					cost += m.usage.cost?.total || 0;
-
-					const promptTokens = (m.usage.input || 0) + (m.usage.cacheRead || 0) + (m.usage.cacheWrite || 0);
-					if (promptTokens > 0) {
-						latestCacheHitRate = ((m.usage.cacheRead || 0) / promptTokens) * 100;
-					}
+			const message = entry.type === "message" ? entry.message : undefined;
+			const usage = entry.type === "usage" || entry.type === "compaction" || entry.type === "branch_summary"
+				? entry.usage
+				: message?.role === "assistant" || message?.role === "toolResult" ? message.usage : undefined;
+			// Only the active conversation determines turn count and latest cache hit rate.
+			if (message?.role === "assistant") {
+				turns++;
+				if (usage) {
+					const promptTokens = usage.input + usage.cacheRead + usage.cacheWrite;
+					if (promptTokens > 0) latestCacheHitRate = (usage.cacheRead / promptTokens) * 100;
 				}
 			}
+			if (!usage) continue;
+			input += usage.input || 0;
+			output += usage.output || 0;
+			cacheRead += usage.cacheRead || 0;
+			cacheWrite += usage.cacheWrite || 0;
+			cost += usage.cost?.total || 0;
 		}
 
 		cachedStats = {
