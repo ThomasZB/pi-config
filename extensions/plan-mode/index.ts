@@ -209,24 +209,8 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 				message: {
 					customType: "plan-mode-context",
 					content: `[PLAN MODE ACTIVE]
-You are in plan mode - a read-only exploration mode for safe code analysis.
-
-Restrictions:
-- Built-in edit and write tools are disabled
-- Other currently active tools remain available
-- Bash is restricted to an allowlist of read-only commands
-
-Ask clarifying questions using the questionnaire tool.
-Use brave-search skill via bash for web research.
-
-Create a detailed numbered plan under a "Plan:" header:
-
-Plan:
-1. First step description
-2. Second step description
-...
-
-Do NOT attempt to make changes - just describe what you would do.`,
+Explore without making changes. The edit and write tools are disabled, and Bash uses an allowlist.
+When ready, put numbered steps under a "Plan:" heading.`,
 					display: false,
 				},
 			};
@@ -238,13 +222,11 @@ Do NOT attempt to make changes - just describe what you would do.`,
 			return {
 				message: {
 					customType: "plan-execution-context",
-					content: `[EXECUTING PLAN - Full tool access enabled]
-
+					content: `[EXECUTING PLAN]
 Remaining steps:
 ${todoList}
 
-Execute each step in order.
-After completing a step, include a [DONE:n] tag in your response.`,
+Mark each completed step with [DONE:n] using its original number.`,
 					display: false,
 				},
 			};
@@ -310,8 +292,7 @@ After completing a step, include a [DONE:n] tag in your response.`,
 		]);
 
 		if (choice?.startsWith("Execute")) {
-			const firstTodoItem = todoItems[0];
-			if (!firstTodoItem) return;
+			if (!todoItems.length) return;
 
 			planModeEnabled = false;
 			executionMode = true;
@@ -325,8 +306,7 @@ After completing a step, include a [DONE:n] tag in your response.`,
 Remaining steps:
 ${remainingList}
 
-Start with: ${firstTodoItem.text}
-After completing a step, include a [DONE:n] tag in your response.`;
+Mark each completed step with [DONE:n] using its original number.`;
 			pi.sendMessage(planTodoListMessage, { deliverAs: "followUp" });
 			pi.sendMessage(
 				{ customType: "plan-mode-execute", content: execMessage, display: true },

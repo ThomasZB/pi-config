@@ -1911,16 +1911,10 @@ export default function sessionRecallExtension(pi: ExtensionAPI): void {
 		name: "session_recall",
 		label: "Session Recall",
 		description:
-			"Recall or search raw conversation history that was compacted away or micro-compacted in the current session, or inspect/search previous sessions in the same project directory. " +
-			"Use this tool ONLY when: (1) the user asks about specific details, logs, numbers, errors, or code from earlier in the conversation that were omitted from <summary> or micro-compacted tool outputs; " +
-			"or (2) the user says 'continue previous work' / references a past conversation in the same project. " +
-			"Do NOT call this tool repeatedly for the same entry once retrieved.",
-		promptSnippet:
-			"Search or read compacted/micro-compacted history from the current session or previous sessions in the same project",
+			"Search or read original messages and tool outputs from the current session (including compacted entries) or earlier sessions in this project.",
+		promptSnippet: "Retrieve original messages and tool outputs across project sessions",
 		promptGuidelines: [
-			"When the current session has been compacted (or an older tool output shows `[Micro-compacted toolResult ... #seq]`) and you need the exact original lines, call `session_recall` (`action: \"read\"`, `seq: N` or `action: \"search\"`) instead of guessing.",
-			"When starting a new session and the user asks to continue previous work or references an earlier session in this project, call `session_recall` with `session_id: \"previous\"` (or `action: \"list_sessions\"` / `action: \"search\"` with `scope: \"project\"`).",
-			"To save context tokens, prefer `action: \"search\"` first to pinpoint the `#seq` number, then `action: \"read\"` only that specific `#seq`. Never re-read the same `#seq` if its content is already in active context.",
+			"Use `session_recall` for missing details after compaction or when resuming previous work. Read a known #seq directly or search to locate it. Avoid fetching text already in context.",
 		],
 		parameters: Type.Object({
 			action: Type.Enum(["outline", "search", "read", "list_sessions"] as const, {
@@ -2458,11 +2452,10 @@ export default function sessionRecallExtension(pi: ExtensionAPI): void {
 				extraSections.push(
 					[
 						"<compacted_history_recall>",
-						`This session has been compacted. ${currentInfo.compactedEntries.length} earlier entries (#1..#${currentInfo.compactedEntries[currentInfo.compactedEntries.length - 1]!.seq}) were summarized into <summary>, but their FULL verbatim text (including pasted logs, code, and tool outputs) is still preserved and retrievable via the \`session_recall\` tool.`,
+						`Original entries #1..#${currentInfo.compactedEntries[currentInfo.compactedEntries.length - 1]!.seq} are available via \`session_recall\`.`,
 						userTurns.length > 0
 							? `Compacted user turns index:\n${turnLines.join("\n")}`
 							: "",
-						"IMPORTANT: If the user asks about specific details, log lines, metrics, error messages, or code from earlier turns that are missing or abbreviated in <summary>, DO NOT guess — call `session_recall` (`action: \"search\"` or `action: \"read\"`) once to inspect the exact original entries.",
 						"</compacted_history_recall>",
 					]
 						.filter(Boolean)
@@ -2482,7 +2475,7 @@ export default function sessionRecallExtension(pi: ExtensionAPI): void {
 						"<project_session_continuity>",
 						`Recent sessions in this project directory (${ctx.cwd}):`,
 						sessionLines.join("\n"),
-						"If the user asks to 'continue previous work' (继续之前的工作) or references a past conversation in this project without providing details, call `session_recall` with `session_id: \"previous\"` (`action: \"read\"` or `action: \"outline\"`) or `action: \"search\"` (`scope: \"project\"`) to retrieve the context from the previous session.",
+						'Use session_id: "previous" for the most recent session or scope: "project" to search across sessions.',
 						"</project_session_continuity>",
 					].join("\n"),
 				);

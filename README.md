@@ -1,179 +1,327 @@
-# Pi Pretty Config (`pi-pretty-config`)
+# pi-config
 
-一套开箱即用的 **Pi Coding Agent (`@earendil-works/pi-coding-agent`)** 终端美化与高阶工作流配置包。
+A collection of extensions, themes, subagent definitions, and workflow prompt templates for
+[Pi Coding Agent](https://pi.dev) (`@earendil-works/pi-coding-agent`).
 
----
-
-## ✨ 核心特性一览
-
-### 1. 🎨 终端 UI 深度美化 (`extensions/pretty-ui.ts`)
-- **动态彩色输入引导符 (`❯ `)**：
-  - 普通对话：`❯ `（主题高亮色）
-  - 斜杠命令（`/plan`、`/reload`）：`❯ `（琥珀黄）
-  - Shell 命令（`!ls`、`!!pwd`）：`❯ `（命令橙）
-  - 多行换行自动对齐为 `· `
-- **24-bit Truecolor 流光呼吸灯动画（空闲时 0% CPU 占用）**：
-  - **思考中**：`◉ 思考中 ••• <最新推理摘要>`（紫罗兰 ↔ 冰青色正弦波渐变光球 + 3 点相位流光波浪）
-  - **执行命令中**：`▸ ▰▰▰ ◉ 正在执行命令 ...`（琥珀金 ↔ 冰青色 3 格流光进度块 + 实时跳动计时器，覆盖本地执行与等待模型下一步指令的完整周期）
-  - **输入框联动**：AI 工作期间，输入框上下边框与 `❯ ` 提示符同步柔和呼吸
-- **鼠标悬停（Hover）即时高亮反馈**：
-  - 鼠标移到折叠思考行、单条命令、连续命令组卡片、展开后的某一步历史命令、压缩分割线或输入框上，均有独立的边框/箭头点亮与 `[ ✦ 点击... ]` 徽章提示
-- **Claude Code 风格连续命令折叠与文件变更（Write/Edit）独立 Diff 展示**：
-  - 工具调用前的中间思考自动折叠为 0 行，不打断命令流
-  - 连续执行的探索类工具（`read` / `bash` / `grep` / `find` / `codemode` 等）自动合并为一张 2 行动态卡片，点击即可展开完整历史列表
-  - **文件修改（`write` / `edit`）始终作为独立卡片展示**：实时显示修改文件路径、`+N -M` 行数统计及语法高亮 Diff 预览（默认展示前 10 行变更，左键点击卡片即可随时展开/收起完整 Diff）
-- **富文本终端 Markdown 渲染（告别原始符号）**：
-  - 标题：`◆ H1`、`▎ H2`、`▸ H3`、`• H4`（无 `###`）
-  - 代码块：圆角卡片边框 `╭─ lang ───` / `│ code` / `╰──────────`（无 ```` ``` ````）
-  - 列表与任务：`•` / `◦` / `▪` 多级圆点与 `☑` / `☐` 任务复选框
-- **Claude Code 风格大段用户输入/粘贴日志自动折叠与缩放**：
-  - **输入框内（发送前）**：粘贴超过 5 行或 400 字符的日志（含 `Cmd+V` 与 `Ctrl+V`）自动收拢为高亮胶囊 `[paste #1 +N lines]`；点击胶囊、点击输入框上边框右侧按钮或按 `Ctrl+Alt+F`（`/fold`）可随时在输入框内展开编辑、再次点击一键折回
-  - **对话流内（发送后）**：超过 6 行的长用户输入/报错日志自动折叠为 3 行预览 + `▸ 📋 已折叠 M 行用户输入 (点击或 Ctrl+O 展开)`；鼠标悬停点亮流光提示，左键点击任意多行用户消息即可随时展开或收起
-- **Compact 后自动保留完整历史记录**：
-  - `/compact` 或自动压缩后，上方完整历史对话继续保留在终端滚动区（同时只向大模型发送压缩后的精简上下文，照常省 Token），支持 `/history` 一键切换
+English | [中文](docs/README.zh.md)
 
 ---
 
-### 2. 📊 双行炫彩遥测状态栏与 `/context` 拆解面板 (`extensions/pretty-footer.ts`)
-- **第 1 行**：当前目录 (`📁`) + Git 分支 (`🌿`) + Plan/Subagent 状态 + 模型徽章 (`🤖`) + 思考强度徽章 (`🧠`)
-- **第 2 行**：`CTX ▰▰▰▰▱▱▱▱ 24.5%` 动态变色上下文进度条 + 输入/输出 Token (`↑`/`↓`) + 缓存命中率 (`⚡`) + 累计费用 (`💰`)
-- **`/context` 上下文可视化拆解面板**：
-  - 基于最近一轮 API 真实 Token 数精确校准，展示多色分段进度条
-  - 拆解 6 大分类（`System & Memory`、`Tool Definitions`、`Messages`、`Tool Outputs`、`Autocompact Buffer`、`Free Space`）并统计**微压缩已节省的 Token 数**
-  - 列出当前上下文窗口中占用最大的 **Top 5 Context Consumers**（带 `#seq` 序号）
+## Features
 
----
+- **Terminal UI and status bar.** Mode-colored prompt indicator, collapsible pastes and long user
+  messages, grouped read/search/bash tool cards with standalone file-edit diffs, formatted
+  Markdown, a two-line telemetry footer, and a `/context` token breakdown.
+- **Adaptive compaction.** Percentage-based `/autocompact` threshold that scales with the active
+  model's context window, compacts at turn boundaries without aborting tool loops, and keeps
+  summaries structured.
+- **Session recall and micro-compaction.** On-demand `#seq` recall after compaction, same-project
+  cross-session continuity, unchanged `read` deduplication, and cache-aware pruning of stale tool
+  outputs.
+- **Persistent memory.** Project (`.pi/MEMORY.md`) and global (`~/.pi/agent/MEMORY.md`) Markdown
+  memory loaded at session start.
+- **Dual-model routing and subagents.** Choose a lightweight default for auxiliary tasks with
+  `/fast-model`. Four subagents (`scout`, `planner`, `reviewer`, `worker`) support three chained workflows.
+- **Safety and workflow helpers.** Auto Mode command review, protected path guards, plan mode,
+  session handoff, git stash checkpoints, interactive shell support, web search/fetch, and
+  `.claude/rules/` loading.
+- **Themes.** Three terminal themes (`tokyo-night`, `catppuccin-mocha`, `catppuccin-latte`) with
+  light/dark pairing.
 
-### 3. 🧠 三层记忆与无损上下文引擎 (`memory.ts` + `session-recall.ts`)
+[Quick start](#quick-start) · [Context and recall](#context-memory-and-recall) ·
+[Subagents and safety](#dual-model-routing-subagents-and-safety) · [Configuration](#configuration) ·
+[Commands](#commands-and-shortcuts) · [Testing](#testing)
 
-#### ① 项目级 + 全局双层持久记忆 & Auto Memory (`extensions/memory.ts`)
-- **项目记忆**：`<项目根目录>/.pi/MEMORY.md`
-- **全局记忆**：`~/.pi/agent/MEMORY.md`
-- **Claude Code 同款 Auto Memory 机制**：
-  - 模型在对话中主动记录**用户纠正/反馈（feedback）**、**非显而易见的项目构建/架构特殊约定（project）**与**个人偏好（user）**，不记录易过期的代码模块总结
-  - **200 行 / 25KB 启动加载上限**：每次新会话仅加载前 200 行（或 25KB），写入自动去重，接近或超出上限时自动提醒模型合并精简旧条目
+## Quick start
 
-#### ② 无损历史回溯 + 跨会话项目连续性 + 智能工作区窗口微压缩 (`extensions/session-recall.ts`)
-- **跨会话项目连续性（Cross-Session Continuity）**：
-  - 自动索引同一项目目录（`cwd`）下最近的多个历史会话摘要（首尾问题 + 会话 ID）注入 `<project_session_continuity>`
-  - 当你新开窗口说“继续之前的工作”或询问上次改了什么时，模型会自动调用 `session_recall(session_id: "previous" | scope: "project")` 检索或读取历史会话记录
-- **Compact 后无损原文回溯（Post-Compaction Recall）**：
-  - 当会话触发 `/compact` 或自动压缩后，自动生成确定性的 `#1..#N` 压缩前历史时间线目录，模型需要具体报错、行号或代码细节时可随时按 `#seq` 精确调取原始记录，彻底解决压缩失忆问题
-- **智能缓存感知工作区窗口管理（`fastModel` + 位置感知缓存回本 ROI）**：
-  - **未改动重复 `read` 零成本拦截**：当模型再次读取已在上下文中完整展开且文件内容一字未变的文件时，当场拦截为单行 `#seq` 引用（TUI 显示 `unchanged (#seq)`）；若你在外部修改过文件，则完整放行最新内容并将旧快照标记为过期
-  - **`fastModel` 紧凑工作区筛选**：在发送新消息（含执行中途 `steer` 插话 / `followUp` 追问）时，将打开的大工具窗口整理成紧凑标签栏摘要交给 `/fast-model` 评估，精准折叠一次性搜索、无关调查分支与历史构建日志，保留当前正在修改/对照的核心源码文件（避免下一轮被迫重读）
-  - **位置感知后缀缓存回本公式（Position-Aware Suffix ROI）**：按每个待关窗口在上下文中的精确位置计算“破坏后续保留热缓存罚款 vs 预期多轮节省收益”——靠近队尾的废料窗口低成本当场折叠，压在深层热缓存底下的早期小窗口自动留待空闲超 `cacheTtlMinutes`（缓存自然过期）时零成本清理；所有折叠均保留 `[Head 10 行 + Tail 8 行 + #seq 回溯指针]` 无损兜底
+### Compatibility
 
----
+Tested with Pi 1.8.0 and 1.10.0. Use a Truecolor terminal for the full color palette.
+Some UI extensions depend on Pi internals, so check the editor and tool cards after an upgrade.
+The [regression suite](#testing) requires Node.js 22.18 or later.
 
-### 4. ⚡ 主模型 / 轻量模型双层架构、自适应自动压缩与 `scout` 探索分流 (`compaction-model.ts` + `subagent/` + `permission-gate.ts` + `session-recall.ts`)
-- **百分比自适应自动压缩 (`/autocompact`)**：
-  - **百分比优先，随模型窗口自动缩放**：支持配置如 `"autoCompact": "80%"`（或通过 `/autocompact` 交互面板选择 `75%` / `80%` / `85%` / `90%` / 自定义 / `off`），动态按当前激活模型的真实 `contextWindow` 计算水位（200K 模型在 160K 触发，换 1M 新模型自动扩容至 800K 触发，绝不因旧阈值锁死更强模型）
-  - **任务边界无感触发 + 零 Prompt 污染**：仅在整轮任务完成后（`agent_settled`）触发，绝不在多步工具链执行中途打断推理；不注入任何 LLM Tool Schema 或 System Prompt 规则，对模型注意力 0 干扰
-- **统一轻量模型 (`/fast-model`)**：
-  - 对标 Claude Code 的双模型设计：平时编码用主模型（`/model`），高频辅助任务统一配置一个便宜快速的轻量模型（`/fast-model`，如 Haiku / Flash，默认强制 `thinking: off`）
-  - **一处配置，五处共用**：
-    1. **上下文压缩**（`/compact` 与自动压缩）
-    2. **代码库探索子 Agent**（`scout` / Explore）
-    3. **工作区工具窗口智能折叠**（`session-recall.ts` 智能微压缩）
-    4. **敏感命令安全审核**（`permission-gate.ts` 的 Auto Mode）
-    5. **分支历史摘要**（`/tree` 切换分支时）
-- **`scout` (Explore) 轻量探索子 Agent**：
-  - 当主模型需要跨多文件搜索或理清未知调用链时，自动派发给 `scout` 在隔离上下文中探索（支持多任务并行 `tasks`），主对话只接收几百 Token 的 `{文件 + 行号 + 核心签名}` 浓缩结论
-  - 子进程自动以极速模式启动（`--no-extensions --no-mcp --no-context-files`），并内置 `codemode` 支持单轮批量检索
-  - 每个 `scout` 默认最多运行 300 秒、50 轮。连续重复相同工具和参数时会提前结束，返回原因和已有文字。可在 `settings.json` 中设置 `subagent.scout.timeoutSeconds` 和 `subagent.scout.maxTurns`，详见 [示例配置](settings.example.json)。
-  - 主会话和状态栏统计子代理上报的用量和费用。状态栏的对话轮数和最近一次缓存命中率只计算主会话。
+### Install the full bundle
 
----
-
-### 5. 🛠️ 全部内置扩展、Subagents 与工作流模板一览
-| 扩展 / 模块 | 功能说明 |
-| :--- | :--- |
-| `pretty-ui.ts` | 24-bit 流光呼吸灯、连续工具折叠、Write/Edit 独立 Diff 卡片、长粘贴/长输入折叠、富文本 Markdown、Compact 历史保留 |
-| `pretty-footer.ts` | 双行炫彩遥测状态栏 + `/context` 上下文 Token 拆解与微压缩省流统计面板 |
-| `session-recall.ts` | 压缩前 `#seq` 原文回溯 + 同项目跨会话历史检索 + `fastModel` 智能工作区窗口管理与位置感知微压缩（`session_recall` 工具 + `/recall` 命令） |
-| `compaction-model.ts` | 统一轻量模型（`/fast-model`）+ 百分比自适应自动压缩（`/autocompact`）+ 语义状态保真压缩提示词 |
-| `memory.ts` | 项目级（`.pi/MEMORY.md`）+ 全局（`~/.pi/agent/MEMORY.md`）持久记忆与 Auto Memory（200 行上限） |
-| `subagent/` + `agents/*.md` | 4 个专职子智能体：`scout`（轻量只读探索）、`planner`（架构规划）、`worker`（独立上下文执行）、`reviewer`（代码审查） |
-| `prompts/*.md` | 3 个组合工作流模板命令：`/scout-and-plan`（探索+规划）、`/implement`（探索+规划+实现）、`/implement-and-review`（实现+审查） |
-| `permission-gate.ts` | Claude Code 风格 **Auto Mode 智能安全审核 (`/auto-mode`)**：结合工作目录与用户意图由 `/fast-model` 自动放行项目内合规清理，拦截越界或高危未知命令 |
-| `plan-mode/` | 只读探索规划模式（`/plan`、`Ctrl+Alt+P`、`/plan-todos`） |
-| `web.ts` | 原生联网搜索与网页抓取工具（`web_search` + `web_fetch`，基于 DeepSeek Search/Fetch API，支持 Tavily / 直连自动兜底） |
-| `questionnaire.ts` | 结构化多选/Tab 交互提问工具（`questionnaire`） |
-| `todo.ts` | 会话内任务看板工具与 `/todos` 命令 |
-| `handoff.ts` | `/handoff <目标>` 提炼高密度语义状态（已验证事实、改动验证状态、防踩坑记录与执行计划）并开启新会话 |
-| `git-checkpoint.ts` | 每轮修改前自动创建 `git stash` 检查点，`/fork` 时可一键回滚代码 |
-| `protected-paths.ts` | 禁止写入 `.env`、`.git/`、私钥等敏感路径 |
-| `interactive-shell.ts` | `/shell <命令>` 切换到原生交互式终端（支持 `vim`、`htop`、`git rebase -i`） |
-| `claude-rules.ts` | 自动扫描并按需引导读取 `.claude/rules/*.md` 项目规范 |
-| `notify.ts` / `titlebar-spinner.ts` | 任务完成桌面通知 & 终端标题栏运行动画 |
-
----
-
-### 6. 🎨 三套精选无底色污染主题 (`themes/`)
-- `tokyo-night`（深邃蓝紫暗色主题）
-- `catppuccin-mocha`（柔和暖调暗色主题）
-- `catppuccin-latte`（清爽护眼亮色主题）
-
----
-
-## 🚀 给其他 Pi 安装使用的两种方式
-
-### 方式一：一键脚本完整安装（推荐，包含 Subagents 与默认主题配置）
-
-把本目录发给其他机器或同事（或推送到 Git 仓库后 `git clone`），进入目录执行：
+Clone the repository and enter its directory.
 
 ```bash
-# 复制模式安装（将 extensions / themes / agents / prompts 安装到 ~/.pi/agent）
-./install.sh
+git clone https://github.com/ThomasZB/pi-config.git
+cd pi-config
+```
 
-# 或者：软链接模式安装（直接修改本仓库代码后在 pi 里 /reload 即可生效）
+> [!WARNING]
+> Both installer modes replace matching files and **entire directories** under
+> `$PI_CODING_AGENT_DIR` (default `~/.pi/agent`). Back up any local changes in `extensions/`,
+> `themes/`, `agents/`, and `prompts/` first.
+
+**Choose one installation mode.** For a standalone copy, use the default mode.
+
+```bash
+./install.sh
+```
+
+For local development, keep the repository in place and link its files instead.
+
+```bash
 ./install.sh --link
 ```
-> 💡 `install.sh` **不会覆盖**目标机器原有的 `auth.json`、`defaultProvider` 或 `defaultModel`，只会安全地注入扩展、主题、智能体配置与默认主题项。
 
----
+Run `/reload` in an open Pi session. If `settings.json` is missing, the installer copies
+[`settings.example.json`](settings.example.json). For an existing configuration, it fills in missing
+`theme`, `defaultTools`, and `web` settings. It leaves `auth.json`, `defaultProvider`, and
+`defaultModel` alone. Use `/fast-model` to choose a model available from your provider.
 
-### 方式二：使用 Pi 原生包管理器安装 (`pi install`)
+### Other installation options
 
-本目录已包含标准的 `package.json`（含 `"pi"` 清单），在其他机器上可直接运行：
+**Pi package manager.** Run `pi install /path/to/pi-config` for a local checkout, or install from Git.
 
 ```bash
-# 从本地路径安装
-pi install /path/to/pi_config
-
-# 或推送到 Git 仓库后从远程安装
 pi install git+https://github.com/ThomasZB/pi-config.git
 ```
 
----
+The package manifest registers extensions, themes, and prompts. To use the bundled subagents,
+copy or link `agents/*.md` into your agent directory's `agents/` folder (normally `~/.pi/agent/agents/`).
+Project agents in `.pi/agents/` are available when `agentScope` is `project` or `both`.
 
-## 插件回归测试
+**Individual extensions.** Copy the desired files into `~/.pi/agent/extensions/` or a project's
+`.pi/extensions/`. For `plan-mode/` and `subagent/`, copy the whole directory.
 
-使用 Node.js 22.18+ 和 Pi 本地安装的依赖，运行 `bash tests/verify.sh`。也可以指定已安装的版本，例如 `bash tests/verify.sh 1.10.0`。脚本在临时目录中运行，使用模拟子进程，不调用模型。找到 `tsc` 时会先做严格类型检查，也可用 `TSC_BIN` 指定编译器路径。
+## Terminal UI and status bar
 
-## ⌨️ 常用快捷命令速查
+`extensions/pretty-ui.ts` and `extensions/pretty-footer.ts` keep long tool runs readable.
 
-| 命令 / 快捷键 | 作用 |
+- **Input editor and activity indicator.** Draws a `❯ ` prompt indicator colored by input mode
+  (normal prompt, `/command`, or `!shell`) with `· ` multiline alignment, hover highlights, and a
+  24-bit Truecolor activity animation. The animation timer stops when the agent is idle.
+- **Paste and user-message folding.** Pastes exceeding 5 lines or 400 characters collapse to
+  `[paste #N +M lines]` inside the editor; sent user messages exceeding 6 lines or 450 characters
+  collapse to a 3-line preview in the chat stream. Toggle either by clicking, `/fold`, or
+  `Ctrl+Alt+F`.
+- **Tool grouping and standalone diffs.** Intermediate reasoning before tool calls folds away to 0
+  lines once execution starts. Consecutive read, search, bash, or `codemode` calls merge into a
+  compact clickable group card, while `write`, `edit`, and file-editing `codemode` calls remain
+  standalone diff cards with a compact preview that expands on click or `Ctrl+O`. Toggle with
+  `/compact-tools`.
+- **Markdown and scrollback.** Renders formatted headings, framed code blocks, lists, and task
+  checkboxes (`/pretty-md`). After `/compact` or auto-compaction, prior messages remain visible in
+  the local scrollback while only the compacted context is sent to the model (`/history`).
+- **Two-line footer (`/footer`).** Line 1 shows the working directory, git branch, extension
+  statuses, active model, and thinking level. Line 2 shows the context usage bar, input/output
+  token counts, prompt cache hit rate, cumulative cost, and turn count.
+- **Context breakdown (`/context`).** Calibrated against actual API token usage from the latest
+  turn, splitting the window into `System & Memory`, `Tool Definitions`, `Messages`, `Tool Outputs`,
+  `Autocompact Buffer`, and `Free Space`. It shows tokens saved by micro-compaction and lists the
+  five largest entries by token count, each labeled with its `#seq` for recall.
+- **Themes (`themes/`).** The installer pairs `catppuccin-latte` for light mode with `tokyo-night`
+  for dark mode when no theme is set. `catppuccin-mocha` is also available.
+
+## Context, memory, and recall
+
+### Adaptive compaction
+
+`extensions/compaction-model.ts` manages automatic compaction and summary quality without adding
+tool schemas or system-prompt rules to the main conversation:
+
+- **Percentage-first thresholds.** `/autocompact` accepts percentages such as `80%`, scaling with
+  any model's `contextWindow` (160K on a 200K model, 800K on a 1M model). Fixed token thresholds such
+  as `160k` are capped at 80% of the active window so switching to a smaller model still compacts in
+  time.
+- **Turn-boundary triggering.** Auto-compaction runs at `turn_end` boundaries via
+  `CompactionEntryDraft` (with an `agent_settled` fallback) so multi-step tool loops are not
+  aborted mid-turn. It also intercepts `session_before_compact` so `/autocompact off` and custom
+  thresholds take effect immediately.
+- **Tail sizing and hysteresis.** The retained recent tail is sized to the room left below the
+  trigger after the system prompt, tool definitions, and summary—and halved if needed so the
+  compacted context lands well below the trigger. When only the latest step's tool results push
+  context over the threshold, mid-turn compaction waits one step; after a compaction, the next one
+  waits until context grows again unless compacting would free at least as much.
+- **Structured state summaries.** Injects state-preservation guidelines into `/compact`,
+  auto-compaction, and `/tree` branch summaries: separating verified facts from hypotheses,
+  recording verification status of edits, preserving ruled-out approaches, and keeping recall
+  pointers.
+
+### Session recall and micro-compaction
+
+`extensions/session-recall.ts` provides the `session_recall` tool and the `/recall` command.
+
+- **Post-compaction recall.** After manual or automatic compaction, the system prompt includes
+  the range of summarized entries and an index of up to 15 of the most recent user messages
+  in that range. Use `session_recall` to search earlier messages and tool outputs or read the
+  original text of an entry by `#seq`.
+- **Cross-session continuity.** Indexes recent prior sessions in the same working directory (`cwd`)
+  so a new session can inspect earlier work via `session_recall` (`session_id: "previous"` or
+  `scope: "project"`).
+- **Unchanged `read` deduplication.** Intercepts repeat `read` calls for files still intact in
+  context when the content is unchanged, replacing them with a single-line `#seq` reference without
+  invalidating the prompt cache. If the file was modified externally, the full new content passes
+  through and the older snapshot is marked superseded.
+- **Cache-aware window pruning.** On new user prompts (including `steer` and `followUp`),
+  `fastModel` inspects a compact summary of open large tool outputs to fold finished exploration
+  logs while keeping active source files. Each candidate is gated by a position-aware suffix cache
+  ROI check: outputs near the tail fold cheaply, while early outputs behind a large hot prefix wait
+  until expected multi-turn savings outweigh the cache rewrite cost or the cache TTL
+  (`cacheTtlMinutes`, default 6 minutes) expires. Folded outputs preserve head/tail excerpts and a
+  `#seq` pointer.
+
+### Persistent memory
+
+`extensions/memory.ts` keeps durable Markdown notes in `<cwd>/.pi/MEMORY.md` (project scope) and
+`~/.pi/agent/MEMORY.md` (global scope), injecting non-empty files into the system prompt up to 200
+lines or 25 KB per file. The agent reads and updates notes through the `memory` tool (with
+deduplication and size warnings); users can manage entries directly with `/remember [-g] <note>`
+and `/memory [edit|edit-global]`.
+
+## Dual-model routing, subagents, and safety
+
+### Fast model
+
+Use `/fast-model` to set `fastModel` in `settings.json`. It provides a shared default for
+compaction, `/tree` branch summaries, `scout`, smart micro-compaction, and Auto Mode command review.
+
+- Set `compaction.model` and `compaction.thinkingLevel` for compaction and branch summaries.
+- Set `subagent.models.scout` to select a separate exploration model. By default, Scout asks the model
+  to disable thinking. Smart micro-compaction uses the lowest available level if the model requires thinking.
+- The `--fast-model` and `--compact-model` flags affect compaction, branch summaries, and smart
+  micro-compaction for the current run. Scout and Auto Mode read their own settings and environment
+  variables independently of these flags.
+
+### Subagents and workflows
+
+`extensions/subagent/` spawns isolated `pi` subprocesses in three execution modes: single
+(`{ agent, task }`), parallel (`{ tasks }`, up to 8 tasks with 4 concurrent), and chained
+(`{ chain }` with `{previous}` placeholder). Four agent definitions live in `agents/`:
+
+| Agent | Purpose | Model | Tools |
+| :--- | :--- | :--- | :--- |
+| `scout` | Codebase exploration (`omitContextFiles: true`) | `fast` (`thinking: off`) | `read`, `grep`, `find`, `ls`, `bash`, `codemode` |
+| `planner` | Implementation plans from recon context | Session model | `read`, `grep`, `find`, `ls` |
+| `reviewer` | Code quality and security review | Session model | `read`, `grep`, `find`, `ls`, `bash` |
+| `worker` | General-purpose implementation in isolated context | Session model | Default tools |
+
+Three workflow prompt templates in `prompts/` chain these agents: `/scout-and-plan <task>`,
+`/implement <task>` (`scout -> planner -> worker`), and `/implement-and-review <task>`
+(`worker -> reviewer -> worker`).
+
+Each `scout` run defaults to 300 seconds and 50 turns (`subagent.scout.timeoutSeconds` and
+`subagent.scout.maxTurns` in `settings.json`), and stops early if it repeats identical tool-call
+sequences (3 passes for 1–7 turns, 2 passes for 8–24 turns). Subagent token usage and cost roll up
+into the session and footer, while the footer's turn count and latest cache hit rate reflect only the
+main conversation. See [`extensions/subagent/README.md`](extensions/subagent/README.md) for details.
+
+### Safety and utilities
+
+These controls help prevent accidental edits. Tools still run with your account's filesystem
+permissions. Both `scout` and `reviewer` can run `bash`, and their subprocesses can run without
+extensions. Use a sandbox if you need filesystem isolation.
+
+- **Auto Mode command gate (`extensions/permission-gate.ts`, `/auto-mode`).** Routine commands skip
+  model review. With Auto Mode enabled, a model evaluates potentially risky commands using the
+  working directory and recent user messages. Commands matching a high-risk rule always require
+  approval. When approval is required, Pi prompts in interactive sessions and blocks the command
+  without a UI.
+- **Protected paths (`extensions/protected-paths.ts`).** Blocks `write` and `edit` operations on
+  `.git/`, `node_modules/`, `.env`, and `.env.*` (allowing `.env.example`, `.sample`, `.template`,
+  `.dist`, and `.defaults`).
+- **Plan mode (`extensions/plan-mode/`, `/plan`, `Ctrl+Alt+P`, `--plan`).** Disables the built-in
+  `write` and `edit` tools and filters `bash` commands through an allowlist. Other active tools remain
+  available. Pi extracts numbered steps from the last `Plan:` section and tracks `[DONE:n]` markers.
+  View progress with `/plan-todos`. See the [plan mode guide](extensions/plan-mode/README.md).
+
+Remaining bundled extensions:
+
+| Extension | Purpose |
 | :--- | :--- |
-| `/reload` | 热重载所有扩展、主题、智能体与配置（并恢复完整历史视图） |
-| `/fast-model` | 交互式选择或查看全局轻量模型（统一用于 `/compact` 压缩、`scout` 探索、智能窗口微压缩、`/tree` 分支摘要与 Auto Mode 审核） |
-| `/autocompact` | 交互式设置上下文自动压缩水位（如 `/autocompact 80%` 随模型窗口自动缩放、`off` 关闭、`auto` 恢复默认、`status` 查看状态） |
-| `/context` | 打开彩色上下文占用拆解面板（查看 System / Tools / Messages / Tool Outputs 占比、自动压缩水位、微压缩节省 Token 数及 Top 5 占用项） |
-| `/auto-mode` | 查看或开关敏感命令 Auto Mode 智能审核（`on` / `off` / `status`） |
-| `/recall` | 查看回溯与智能窗口管理状态（`/recall smart on\|off` 开关 `fastModel` 筛选；`/recall ttl <分钟>` 设置缓存过期整理时间；`/recall compact [all]` 立即整理） |
-| `/fold` (`Ctrl+Alt+F`) | 一键展开/折叠输入框内的粘贴日志块，或展开/折叠对话中的多行用户输入 |
-| `/history` | 切换「保留 Compact 前完整历史记录」vs「仅显示压缩后精简视图」 |
-| `/compact-tools` | 切换「Claude 风格连续命令折叠 + 呼吸灯视图」vs「默认输出」 |
-| `/pretty-md` | 切换「富文本终端 Markdown 卡片渲染」vs「原始 Markdown」 |
-| `/footer` | 切换「双行炫彩进度条状态栏」vs「单行极简状态栏」 |
-| `/remember <内容>` | 写入当前项目记忆（加 `-g` 写入全局记忆） |
-| `/memory` | 查看当前生效记忆（`/memory edit` 打开编辑器修改） |
-| `/plan` (`Ctrl+Alt+P`) | 切换只读规划模式（Plan Mode） |
-| `/todos` | 查看当前 Todo 列表 |
-| `/shell <命令>` | 打开原生交互式终端执行命令（如 `vim`、`htop`） |
-| `/scout-and-plan <任务>` | 启动 `scout` 探索代码库并交由 `planner` 生成实施计划 |
-| `/implement <任务>` | 自动串联 `scout -> planner -> worker` 完成探索、规划与代码实现 |
-| `/implement-and-review <任务>` | 自动串联 `worker -> reviewer` 完成代码实现与独立审查 |
-| `/handoff <目标>` | 将当前会话上下文提炼移交到新会话 |
-| `/tree` | 打开完整会话历史树（支持全文搜索与回溯分支） |
+| `web.ts` | Native `web_search` and `web_fetch` via DeepSeek Search/Fetch API (`DEEPSEEK_API_KEY`), with Tavily (`TAVILY_API_KEY`) fallback for search and direct HTTP fallback for fetch |
+| `handoff.ts` | `/handoff <goal>` distills verified facts, verification status, ruled-out approaches, and next steps into a draft prompt for a new session |
+| `git-checkpoint.ts` | Runs `git stash create` before each turn (keeping the last 50) so `/fork` can offer to restore working-tree state |
+| `interactive-shell.ts` | Intercepts interactive `!` shell commands (`!vim`, `!htop`, `!git rebase -i`, or `!i <cmd>` to force interactive mode) and suspends the TUI while they run |
+| `claude-rules.ts` | Scans `.claude/rules/**/*.md` and lists available rule files in the system prompt for on-demand reading |
+| `questionnaire.ts` | Interactive single-question list and multi-question tabbed `questionnaire` tool |
+| `todo.ts` | Branch-aware `todo` tool stored in session entries, plus `/todos` viewer |
+| `notify.ts` | Terminal notification on completion via OSC 777, OSC 99, or Windows toast |
+| `titlebar-spinner.ts` | Braille spinner in the terminal title bar while the agent is running |
+
+## Configuration
+
+[`settings.example.json`](settings.example.json) shows the settings used for a fresh script install.
+With `pi install` or an existing configuration, check these values in your own `settings.json`.
+
+- `theme` pairs `catppuccin-latte/tokyo-night` for light and dark modes.
+- `defaultTools` adds `["+grep", "+find", "+ls", "+codemode"]`.
+- `fastModel` sets the [shared default for auxiliary tasks](#fast-model).
+- `autoCompact` accepts percentages or token counts. The example recommends `"80%"`. If omitted,
+  Pi's native compaction settings apply. Use `"auto"` for the native threshold or `"off"` to
+  disable automatic threshold compaction.
+- `subagent.scout` defaults to `{ "timeoutSeconds": 300, "maxTurns": 50 }`.
+- `web`: `{ "deepseekApiKeyEnv": "DEEPSEEK_API_KEY" }` (optional `tavilyApiKeyEnv` / `TAVILY_API_KEY`).
+- `microCompaction`: controls `smartSelection`, `deduplicateReads`, `cacheTtlMinutes`,
+  `keepRecentToolSteps`, `minToolResultChars`, and cache ROI parameters.
+
+Optional environment variables: `DEEPSEEK_API_KEY`, `TAVILY_API_KEY`, `INTERACTIVE_COMMANDS` /
+`INTERACTIVE_EXCLUDE` (comma-separated overrides for `interactive-shell.ts`), and
+`PI_CODING_AGENT_DIR`.
+
+## Commands and shortcuts
+
+| Command / Shortcut / Flag | Action |
+| :--- | :--- |
+| `/fast-model` | Select or inspect the shared lightweight model. See [per-run flags](#fast-model). |
+| `/autocompact [80% \| 160k \| off \| auto \| status \| now \| -p ...]` (`--autocompact`) | Configure or trigger adaptive auto-compaction |
+| `/context` | Show calibrated token breakdown, micro-compaction savings, and top 5 consumers |
+| `/recall [status \| smart on\|off \| ttl <min> \| compact [all] \| on \| off]` | Inspect recall index and manage smart micro-compaction |
+| `/auto-mode [on \| off \| status]` | Toggle or inspect Auto Mode command review |
+| `/remember [-g] <note>` / `/memory [edit \| edit-global]` | Add, view, or edit project and global persistent memory |
+| `/plan` (`Ctrl+Alt+P`, `--plan`) / `/plan-todos` | Toggle plan mode or view extracted plan steps |
+| `/todos` | View the branch-local todo list |
+| `/handoff <goal>` | Generate a handoff prompt from current session state into a new session |
+| `/fold` (`Ctrl+Alt+F`) | Fold or expand pasted blocks in the editor or long user messages in chat |
+| `/history` | Toggle keeping pre-compaction messages visible in local scrollback |
+| `/compact-tools` | Toggle grouped tool cards and activity indicators |
+| `/pretty-md` | Toggle formatted terminal Markdown rendering |
+| `/footer` | Toggle between the two-line telemetry footer and Pi's default footer |
+| `/scout-and-plan <task>`, `/implement <task>`, `/implement-and-review <task>` | Run chained subagent workflows |
+| `!vim`, `!htop`, `!git rebase -i`, `!i <cmd>` | Run interactive terminal programs by suspending the TUI |
+
+## Testing
+
+Run the regression suite with Node.js 22.18+ and Pi's installed dependencies:
+
+```bash
+bash tests/verify.sh
+# or target a specific installed Pi release
+bash tests/verify.sh 1.10.0
+```
+
+[`tests/verify.sh`](tests/verify.sh) copies the extensions, agents, and tests into a temporary directory.
+It links the installed release's `node_modules` directory. Set `PI_NODE_MODULES` to override its path.
+If `tsc` is on your PATH or `TSC_BIN` points to it, the script runs a strict type check before the
+offline tests. The tests use a mock Pi subprocess and make no live model calls.
+
+## Layout
+
+```
+extensions/   Pi extensions (UI, footer, compaction, recall, memory, subagent, plan-mode, safety, tools)
+agents/       Subagent definitions (scout, planner, reviewer, worker)
+prompts/      Chained workflow prompt templates (scout-and-plan, implement, implement-and-review)
+themes/       Terminal color themes (tokyo-night, catppuccin-mocha, catppuccin-latte)
+tests/        Offline regression tests and verification script
+install.sh    Installer script (copy or --link into ~/.pi/agent)
+settings.example.json   Sample Pi settings covering themes, fastModel, autoCompact, and microCompaction
+package.json  Pi package manifest
+docs/         Translated documentation
+```
+
+## Related work and acknowledgements
+
+- [Pi Coding Agent](https://pi.dev) (`@earendil-works/pi-coding-agent`). Several extensions
+  (`subagent`, `plan-mode`, `permission-gate`, `protected-paths`, `git-checkpoint`, `handoff`,
+  `interactive-shell`, `questionnaire`, `todo`, `claude-rules`, `notify`, `titlebar-spinner`)
+  originate from or build on Pi's official extension examples.
+- Context hygiene, persistent auto-memory, dual-model fast routing, Auto Mode command review, and
+  collapsible terminal UI patterns draw on [Claude Code](https://claude.com/claude-code), `pi-vcc`
+  (`#seq` recall), `pi-smart-compact` (cross-session continuity), and semantic state preservation
+  guidelines inspired by arXiv:2611.05306 Appendix A.
+- Color palettes follow [Tokyo Night](https://github.com/folke/tokyonight.nvim) and
+  [Catppuccin](https://github.com/catppuccin/catppuccin) (Mocha and Latte).
+- Most of the extension code was written with coding agents, under the author's design, review, and
+  testing.

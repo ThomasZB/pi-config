@@ -211,9 +211,8 @@ export default function memoryExtension(pi: ExtensionAPI) {
 			"Read or update persistent project (.pi/MEMORY.md) or global (~/.pi/agent/MEMORY.md) memory across sessions.",
 		promptSnippet: "Save or update persistent project/global memories across sessions",
 		promptGuidelines: [
-			"Use the `memory` tool when the user explicitly asks you to remember something, OR proactively (auto-memory) when you learn: (1) user corrections/feedback on your approach or style so you don't repeat mistakes, (2) non-obvious project build/test commands, architectural constraints, or gotchas not obvious from the code, or (3) recurring user preferences.",
-			"Do NOT save generic module summaries, file trees, or facts easily derived by reading the code or git history.",
-			"Prefer `scope: \"project\"` for repository-specific knowledge and `scope: \"global\"` for user-wide preferences. Keep each entry to one concise line (only the first 200 lines / 25KB of MEMORY.md load at session start).",
+			"Use `memory` when asked to remember something or when you learn a lasting preference, correction, or project detail that would be hard to rediscover.",
+			"Keep each `memory` entry to one concise line. Use project scope for repository knowledge and global scope for user-wide preferences.",
 		],
 		parameters: MemoryParams,
 

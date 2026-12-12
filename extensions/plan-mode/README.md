@@ -1,20 +1,19 @@
 # Plan Mode Extension
 
-Read-only exploration mode for safe code analysis.
+Explore code and review a plan before deciding whether to execute it.
 
 ## Features
 
-- **Built-in write tools disabled**: Disables edit/write while preserving other active tools
-- **Bash allowlist**: Only read-only bash commands are allowed
-- **Plan extraction**: Extracts numbered steps from `Plan:` sections
-- **Progress tracking**: Widget shows completion status during execution
-- **[DONE:n] markers**: Explicit step completion tracking
-- **Session persistence**: State survives session resume
+- Disables the built-in `edit` and `write` tools while preserving other active tools.
+- Filters Bash commands through an allowlist.
+- Extracts numbered steps from the last `Plan:` section and keeps the full text for execution.
+- Tracks progress with `[DONE:n]` markers and a status widget.
+- Restores saved plan state when you resume the session.
 
 ## Commands
 
 - `/plan` - Toggle plan mode
-- `/todos` - Show current plan progress
+- `/plan-todos` - Show current plan progress. `/todos` opens the separate todo list.
 - `Ctrl+Alt+P` - Toggle plan mode (shortcut)
 
 ## Usage
@@ -36,21 +35,21 @@ Plan:
 
 ## How It Works
 
-### Plan Mode (Read-Only)
-- Built-in edit/write tools disabled
-- Other active tools remain available
-- Bash commands filtered through allowlist
-- Agent creates a plan without making changes
+### Planning
+
+The agent inspects the code and proposes steps. Other active tools keep their permissions, and
+Bash filtering checks command text only. Use a sandbox if you need filesystem isolation.
 
 ### Execution Mode
-- Full tool access restored
+- Pi restores the tools that were active before planning.
 - Agent executes steps in order
 - `[DONE:n]` markers track completion
 - Widget shows progress
 
 ### Command Allowlist
 
-Safe commands (allowed):
+#### Allowed examples
+
 - File inspection: `cat`, `head`, `tail`, `less`, `more`
 - Search: `grep`, `find`, `rg`, `fd`
 - Directory: `ls`, `pwd`, `tree`
@@ -58,7 +57,8 @@ Safe commands (allowed):
 - Package info: `npm list`, `npm outdated`, `yarn info`
 - System info: `uname`, `whoami`, `date`, `uptime`
 
-Blocked commands:
+#### Blocked examples
+
 - File modification: `rm`, `mv`, `cp`, `mkdir`, `touch`
 - Git write: `git add`, `git commit`, `git push`
 - Package install: `npm install`, `yarn add`, `pip install`

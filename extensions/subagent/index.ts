@@ -622,7 +622,7 @@ async function runSingleAgent(
 
 	try {
 		const prompt = guard
-			? agent.systemPrompt + `\nFinish within ${guard.maxTurns} turns and ${guard.timeoutSeconds}s. Return partial findings early if needed. Do not repeat searches.`
+			? agent.systemPrompt + `\nYou have up to ${guard.maxTurns} turns and ${guard.timeoutSeconds}s. Report partial findings if time or turns run short.`
 			: agent.systemPrompt;
 		if (prompt.trim()) {
 			const tmp = await writePromptToTempFile(agent.name, prompt);
@@ -801,10 +801,9 @@ export default function (pi: ExtensionAPI) {
 		promptSnippet:
 			"Delegate codebase exploration (scout), planning (planner), review (reviewer), or isolated tasks (worker) to subagents with isolated context",
 		promptGuidelines: [
-			"Whenever a task requires understanding how a feature works across multiple modules/layers (e.g. backend + frontend) or reading more than 3 files—even if you already know the project or found file names via `grep`—delegate the reconnaissance to `subagent` with `agent: \"scout\"` (specify thoroughness: quick, medium, or thorough) first.",
-			"NEVER use `codemode` (`Promise.allSettled([tools.read(...), ...])`) or repeated `read` calls to bulk-read >3 source files into the main context; use `scout` so bulk file reading stays in an isolated subagent context and only a concise summary with exact file paths and line ranges enters the main context.",
-			"When investigating 2+ independent areas or modules, launch parallel `scout` subagents in a single call (`tasks: [...]`).",
-			"Only skip `scout` and use direct `read`/`grep` when the task is localized to 1-3 specific files.",
+			"For cross-module investigations or tasks requiring more than 3 files, you must delegate exploration to `subagent` with `agent: \"scout\"` first, even if you know the file paths.",
+			"Keep bulk reads and large exploratory outputs in the scout's isolated context, including after compaction. After scouting, read targeted line ranges directly for implementation or verification.",
+			"Use parallel scouts via `subagent` (`tasks`) when independent investigations would benefit from running together.",
 		],
 		parameters: SubagentParams,
 
