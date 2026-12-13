@@ -87,6 +87,12 @@ pi install git+https://github.com/ThomasZB/pi-config.git
 - Graphite 默认使用 `graphite-light/graphite-dark` 明暗配对，安装脚本会保留已有主题。可以用 `pi --use-theme graphite-light/graphite-dark` 临时试用。预览中的终端背景为纸白 `#FAF9F6` 和石墨灰 `#191A1D`，Pi 会沿用你的终端底色。`/settings` 里也可以选 `tokyo-night`、`catppuccin-mocha` 或 `catppuccin-latte`。
 - 文件预览按文件类型为上下文和新文件添加语法高亮。修改行保留加减号，并用主题的增删色标记。
 
+### 从回复中复制代码
+
+如果最近一条已保存的助手回复只有一个完整的围栏代码块，按 `Alt+C` 就能直接复制其中的内容。复制时保留缩进，去掉围栏和终端显示产生的折行，也不会额外添加换行符。如果有多个代码块或没有代码块，Pi 会打开选择器，可复制单个代码块或整条回复的 Markdown、纯文本。
+
+输入 `/smart-copy` 随时可以打开选择器，终端拦截 Alt 键时也能用。按数字 1–9 直接复制对应项，或用 ↑/↓ 选择后按 Enter。用 ←/→ 浏览当前分支上更早或更新的回复，按 Esc 取消。Pi 原生的 `Ctrl+X` 和 `/copy` 保持不变。
+
 ## 上下文、记忆与回溯
 
 ### 自适应压缩
@@ -163,6 +169,7 @@ pi install git+https://github.com/ThomasZB/pi-config.git
 | `claude-rules.ts` | 扫描 `.claude/rules/**/*.md` 并把可用规则文件列表注入系统提示词，由模型按需读取 |
 | `questionnaire.ts` | 提供单题列表与多题标签页交互问答工具 `questionnaire` |
 | `todo.ts` | 状态保存在会话分支中的 `todo` 工具与 `/todos` 查看命令 |
+| `smart-copy.ts` | [从回复中复制代码](#从回复中复制代码) |
 | `background.ts` | [后台任务与自动唤醒](#后台任务与自动唤醒) |
 | `notify.ts` | 任务完成时发送终端通知（OSC 777、OSC 99 或 Windows toast） |
 | `titlebar-spinner.ts` | 代理运行期间在终端标题栏显示旋转进度指示 |
@@ -196,6 +203,7 @@ pi install git+https://github.com/ThomasZB/pi-config.git
 | `/jobs`、`/jobs stop <编号>`、`/jobs stop all` | 查看或取消[后台任务](#后台任务与自动唤醒) |
 | `/handoff <目标>` | 基于当前会话提炼移交提示词并开启新会话 |
 | `/fold`（`Ctrl+Alt+F`） | 展开或折叠输入框粘贴块与对话中的长用户输入 |
+| `Alt+C` / `/smart-copy` | [复制代码块或整条回复](#从回复中复制代码) |
 | `/history` | 切换压缩后是否在本地滚动区保留完整历史 |
 | `/compact-tools` | 切换命令合并卡片与活动动画 |
 | `/pretty-md` | 切换终端富文本 Markdown 渲染 |

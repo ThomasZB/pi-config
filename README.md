@@ -135,6 +135,12 @@ For a Git package, run `pi update git+https://github.com/ThomasZB/pi-config.git`
 - **File previews.** Context and new files use syntax highlighting for recognized languages.
   Added and removed lines in edits keep their signs and use the theme's status colors.
 
+### Copy code from a reply
+
+Press `Alt+C` to copy the only fenced block in the latest saved assistant reply. The clipboard receives the block contents without fences, terminal wrapping, or an extra newline. With multiple blocks or none, a picker offers the blocks, full Markdown, and plain text.
+
+Use `/smart-copy` to always open the picker, including when your terminal intercepts Alt. Press 1–9 to copy a numbered item, or use ↑/↓ and Enter. ←/→ browse older and newer replies on the current branch. Esc cancels. Pi's native `Ctrl+X` and `/copy` are unchanged.
+
 ## Context, memory, and recall
 
 ### Adaptive compaction
@@ -266,6 +272,7 @@ Remaining bundled extensions:
 | `claude-rules.ts` | Scans `.claude/rules/**/*.md` and lists available rule files in the system prompt for on-demand reading |
 | `questionnaire.ts` | Interactive single-question list and multi-question tabbed `questionnaire` tool |
 | `todo.ts` | Branch-aware `todo` tool stored in session entries, plus `/todos` viewer |
+| `smart-copy.ts` | [Copy code from a reply](#copy-code-from-a-reply) |
 | `background.ts` | [Background tasks](#background-tasks) with automatic result delivery |
 | `notify.ts` | Terminal notification on completion via OSC 777, OSC 99, or Windows toast |
 | `titlebar-spinner.ts` | Braille spinner in the terminal title bar while the agent is running |
@@ -307,6 +314,7 @@ Optional environment variables: `DEEPSEEK_API_KEY`, `TAVILY_API_KEY`, `INTERACTI
 | `/fold` (`Ctrl+Alt+F`) | Fold or expand pasted blocks in the editor or long user messages in chat |
 | `/history` | Toggle keeping pre-compaction messages visible in local scrollback |
 | `/compact-tools` | Toggle grouped tool cards and activity indicators |
+| `Alt+C` / `/smart-copy` | [Copy a code block or reply](#copy-code-from-a-reply) |
 | `/pretty-md` | Toggle formatted terminal Markdown rendering |
 | `/footer` | Toggle between the two-line telemetry footer and Pi's default footer |
 | `/scout-and-plan <task>`, `/implement <task>`, `/implement-and-review <task>` | Run chained subagent workflows |

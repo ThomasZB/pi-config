@@ -15,6 +15,7 @@ import prettyUI from "./extensions/pretty-ui.ts";
 import { selectWindowsWithFastModel } from "./extensions/session-recall.ts";
 import subagent from "./extensions/subagent/index.ts";
 import { createScoutGuard } from "./extensions/subagent/scout-guard.ts";
+import { copyOptions, smartCopy } from "./extensions/smart-copy.ts";
 import todo from "./extensions/todo.ts";
 
 import { loadThemeFromPath, setThemeInstance } from "./node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/theme.js";
@@ -36,6 +37,49 @@ function register(extension, overrides = {}) {
 	});
 	return { hooks, tool, commands, messages, records };
 }
+
+test("copy only complete fenced blocks, preserving literal content", () => {
+	const source = "`inline`\n\n    indented\n\n````md\n```js\n  foo()\n```\n````\n\n> ~~~\n>   x  \n> ~~~\n\n```\nunfinished";
+	assert.deepEqual(copyOptions(source).blocks.map(b => b.text), ["```js\n  foo()\n```", "  x  "]);
+});
+
+test("smart copy bypasses picker for one block and supports history, digits, plain text and cancel", async () => {
+	const copied = [], notices = [], branch = [];
+	const add = text => branch.push({ type: "message", message: { role: "assistant", content: [
+		{ type: "thinking", thinking: "hidden" }, { type: "text", text },
+	] } });
+	let inputs;
+	const ctx = { mode: "tui", sessionManager: { getBranch: () => branch }, ui: {
+		notify: (...args) => notices.push(args),
+		custom(factory) {
+			let result, finished = false;
+			const picker = factory({ requestRender: noop }, theme, { matches: (data, key) => key === `tui.select.${data}` },
+				text => { finished = true; result = text; });
+			assert.ok(picker.render(22).every(line => visibleWidth(line) <= 22));
+			for (const input of inputs) picker.handleInput(input);
+			assert.ok(finished);
+			return result;
+		},
+	} };
+	const run = (quick = true) => smartCopy(ctx, quick, text => copied.push(text));
+	add("**早**\n\n```sh\n  echo ok\n```");
+	await run();
+	inputs = ["cancel"];
+	await run(false);
+	add("```\nfirst\n```\n\n~~~json\n{}\n~~~");
+	inputs = ["2"];
+	await run();
+	inputs = ["\x1b[D", "confirm"];
+	await run();
+	add("**Hello** `world`");
+	inputs = ["down", "confirm"];
+	await run();
+	inputs = ["1"];
+	await run();
+	assert.deepEqual(copied, ["  echo ok", "{}", "  echo ok", "Hello world", "**Hello** `world`"]);
+	await smartCopy(ctx, true, async () => { throw Error("denied"); });
+	assert.equal(notices.at(-1)[1], "error");
+});
 
 test("session start clears the previous checkpoint", async () => {
 	const { hooks } = register(checkpoint, { exec: async () => ({ stdout: "ref", code: 0 }) });
