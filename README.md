@@ -85,6 +85,12 @@ Project agents in `.pi/agents/` are available when `agentScope` is `project` or 
 **Individual extensions.** Copy the desired files into `~/.pi/agent/extensions/` or a project's
 `.pi/extensions/`. For `plan-mode/` and `subagent/`, copy the whole directory.
 
+### Update another device
+
+For a checkout, run `git pull --ff-only origin main` on `main`, then rerun the original installer (`./install.sh` or `./install.sh --link`). Link installs also need this step to pick up new files. Back up local edits to installed files first, as the installer replaces matching paths.
+
+For a Git package, run `pi update git+https://github.com/ThomasZB/pi-config.git`. Use the source shown by `pi list` if it differs. Run `/reload` in each open session after updating.
+
 ## Terminal UI and status bar
 
 `extensions/pretty-ui.ts` and `extensions/pretty-footer.ts` keep long tool runs readable.
@@ -222,6 +228,14 @@ sequences (3 passes for 1–7 turns, 2 passes for 8–24 turns). Subagent token 
 into the session and footer, while the footer's turn count and latest cache hit rate reflect only the
 main conversation. See [`extensions/subagent/README.md`](extensions/subagent/README.md) for details.
 
+### Background tasks
+
+Try asking “Run the slow tests while you investigate the recent changes. Follow up on any failures.” The model can choose `background` for a Bash command or one user-level subagent. It uses the existing tool and its permission hooks. The corresponding tool must be enabled.
+
+In the TUI and RPC, a result starts a new turn when Pi is idle or queues behind active work. A completed task can therefore incur another model request. With no pending work, the extension never starts a turn. Print and JSON sessions wait for the result.
+
+Use `/jobs` to see active tasks, `/jobs stop 1` to cancel a task, or `/jobs stop all` to cancel all. Tasks belong to the current session. Aborting an active turn, switching branches in the session tree, reloading, or exiting cancels pending tasks.
+
 ### Safety and utilities
 
 These controls help prevent accidental edits. Tools still run with your account's filesystem
@@ -252,7 +266,7 @@ Remaining bundled extensions:
 | `claude-rules.ts` | Scans `.claude/rules/**/*.md` and lists available rule files in the system prompt for on-demand reading |
 | `questionnaire.ts` | Interactive single-question list and multi-question tabbed `questionnaire` tool |
 | `todo.ts` | Branch-aware `todo` tool stored in session entries, plus `/todos` viewer |
-| `background.ts` | Let the model run an independent Bash command or one user subagent while other work continues. Results wake idle TUI/RPC sessions or queue behind active work. Print/JSON sessions wait for the result. |
+| `background.ts` | [Background tasks](#background-tasks) with automatic result delivery |
 | `notify.ts` | Terminal notification on completion via OSC 777, OSC 99, or Windows toast |
 | `titlebar-spinner.ts` | Braille spinner in the terminal title bar while the agent is running |
 
@@ -288,7 +302,7 @@ Optional environment variables: `DEEPSEEK_API_KEY`, `TAVILY_API_KEY`, `INTERACTI
 | `/remember [-g] <note>` / `/memory [edit \| edit-global]` | Add, view, or edit project and global persistent memory |
 | `/plan` (`Ctrl+Alt+P`, `--plan`) / `/plan-todos` | Toggle plan mode or view extracted plan steps |
 | `/todos` | View the branch-local todo list |
-| `/jobs`, `/jobs stop <id>` or `/jobs stop all` | List or cancel background tasks. Aborting an active turn, switching branches in the session tree, reloading, or exiting cancels outstanding tasks. |
+| `/jobs`, `/jobs stop <id>` or `/jobs stop all` | List or cancel [background tasks](#background-tasks) |
 | `/handoff <goal>` | Generate a handoff prompt from current session state into a new session |
 | `/fold` (`Ctrl+Alt+F`) | Fold or expand pasted blocks in the editor or long user messages in chat |
 | `/history` | Toggle keeping pre-compaction messages visible in local scrollback |

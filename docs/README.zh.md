@@ -62,6 +62,12 @@ pi install git+https://github.com/ThomasZB/pi-config.git
 
 **按需安装。** 将需要的扩展文件复制到 `~/.pi/agent/extensions/` 或项目的 `.pi/extensions/`。使用 `plan-mode/` 或 `subagent/` 时请复制整个子目录。
 
+### 在其他设备上更新
+
+如果通过仓库安装，在 `main` 分支执行 `git pull --ff-only origin main`，再按原来的安装方式运行 `./install.sh` 或 `./install.sh --link`。链接模式也需要重新运行一次，才能为新增文件建立链接。安装脚本会替换同名文件和目录，请先备份安装目录中的本地修改。
+
+如果通过 Git 包安装，执行 `pi update git+https://github.com/ThomasZB/pi-config.git`。若安装来源不同，以 `pi list` 显示的地址为准。更新后在已打开的会话中执行 `/reload`。
+
 ## 终端 UI 与状态栏
 
 `extensions/pretty-ui.ts` 和 `extensions/pretty-footer.ts` 让连续调用工具时的终端输出更易读。
@@ -130,6 +136,14 @@ pi install git+https://github.com/ThomasZB/pi-config.git
 
 每个 `scout` 默认限时 300 秒、最多 50 轮（可在 `settings.json` 中通过 `subagent.scout.timeoutSeconds` 和 `subagent.scout.maxTurns` 调整），连续重复完全相同的工具名和参数时会自动提前终止（长度为 1–7 轮的序列连续出现 3 次，或长度为 8–24 轮的序列连续出现 2 次）。子代理上报的 token 用量和费用会计入主会话与状态栏，状态栏的对话轮数和最近一次缓存命中率则只统计主会话。更多细节见 [`extensions/subagent/README.md`](../extensions/subagent/README.md)。
 
+### 后台任务与自动唤醒
+
+可以直接说「跑一下耗时的测试，同时检查最近的改动。如果发现失败，继续排查原因。」模型可以自行选择用 `background` 执行一条 Bash 命令或委派一个用户级子代理。对应工具需要已启用，调用时沿用该工具的权限检查。
+
+在 TUI 和 RPC 中，任务完成后，空闲会话会自动开启新一轮，忙碌时结果会排队等候。这可能产生额外的模型请求。没有待返回的任务时，插件不会自行发起新一轮。Print 和 JSON 模式会等待结果再退出。
+
+用 `/jobs` 查看运行中的任务，用 `/jobs stop 1` 取消指定任务，或用 `/jobs stop all` 全部取消。任务只在当前会话内有效。中断正在执行的回合、切换会话树分支、重新加载或退出时，插件会取消未完成的任务。
+
 ### 安全与辅助工具
 
 这些机制可以降低误操作风险。工具仍拥有当前账户的文件系统权限，`scout` 和 `reviewer` 都能调用 `bash`，其子进程还可能在未加载扩展的情况下运行。需要文件系统隔离时，请使用沙箱。
@@ -149,7 +163,7 @@ pi install git+https://github.com/ThomasZB/pi-config.git
 | `claude-rules.ts` | 扫描 `.claude/rules/**/*.md` 并把可用规则文件列表注入系统提示词，由模型按需读取 |
 | `questionnaire.ts` | 提供单题列表与多题标签页交互问答工具 `questionnaire` |
 | `todo.ts` | 状态保存在会话分支中的 `todo` 工具与 `/todos` 查看命令 |
-| `background.ts` | 模型可以把独立的 Bash 命令或单个用户级子代理放到后台。结果会唤醒空闲的 TUI/RPC 会话，忙时排队。Print 和 JSON 模式会等待结果。 |
+| `background.ts` | [后台任务与自动唤醒](#后台任务与自动唤醒) |
 | `notify.ts` | 任务完成时发送终端通知（OSC 777、OSC 99 或 Windows toast） |
 | `titlebar-spinner.ts` | 代理运行期间在终端标题栏显示旋转进度指示 |
 
@@ -179,7 +193,7 @@ pi install git+https://github.com/ThomasZB/pi-config.git
 | `/remember [-g] <内容>` / `/memory [edit \| edit-global]` | 添加、查看或编辑项目与全局持久记忆 |
 | `/plan`（`Ctrl+Alt+P`、`--plan`） / `/plan-todos` | 切换规划模式或查看提取出的计划步骤 |
 | `/todos` | 查看当前分支的 Todo 列表 |
-| `/jobs`、`/jobs stop <编号>`、`/jobs stop all` | 查看或取消后台任务。中断正在执行的回合、切换会话树分支、重新加载或退出会取消未完成的任务。 |
+| `/jobs`、`/jobs stop <编号>`、`/jobs stop all` | 查看或取消[后台任务](#后台任务与自动唤醒) |
 | `/handoff <目标>` | 基于当前会话提炼移交提示词并开启新会话 |
 | `/fold`（`Ctrl+Alt+F`） | 展开或折叠输入框粘贴块与对话中的长用户输入 |
 | `/history` | 切换压缩后是否在本地滚动区保留完整历史 |
