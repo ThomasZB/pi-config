@@ -5,6 +5,7 @@ import { stripVTControlCharacters } from "node:util";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
+import background from "./extensions/background.ts";
 import checkpoint from "./extensions/git-checkpoint.ts";
 import memory from "./extensions/memory.ts";
 import plan from "./extensions/plan-mode/index.ts";
@@ -433,4 +434,39 @@ test("pretty editor accepts bracketed paste and renders the text", async () => {
 	editor.handleInput("\x1b[200~hello\x1b[201~");
 	assert.equal(editor.getText(), "hello");
 	assert.ok(editor.render(80).join("").includes("hello"));
+});
+
+test("cancelled background work cannot wake a later conversation", async () => {
+	for (const action of ["stop 1", "stop all", "session_shutdown", "session_tree", "agent_settled"]) {
+		const { tool, commands, hooks, messages } = register(background);
+		const work = Promise.withResolvers();
+		let signal;
+		const ctx = { mode: "tui", ui: { notify: noop }, tools: [{ name: "bash" }],
+			executeTool(_name, _args, options) { signal = options.signal; return work.promise; } };
+		await tool.execute("id", { command: "test" }, undefined, undefined, ctx);
+		hooks.agent_settled({ aborted: false }, ctx);
+		assert.equal(signal.aborted, false);
+		if (action.startsWith("stop")) await commands.jobs.handler(action, ctx);
+		else hooks[action]({ aborted: true }, ctx);
+		assert.equal(signal.aborted, true);
+		work.resolve({ result: { content: [{ type: "text", text: "late" }] } });
+		await new Promise(resolve => setImmediate(resolve));
+		assert.equal(messages.length, 0);
+	}
+});
+
+test("background uses only available tools and waits in one-shot sessions", async () => {
+	const { tool, messages } = register(background);
+	const ctx = { mode: "json", tools: [{ name: "subagent" }],
+		async executeTool(name, args) {
+			assert.equal(name, "subagent");
+			assert.deepEqual(args, { agent: "worker", task: "test" });
+			return { result: { content: [{ type: "text", text: "done" }] } };
+		} };
+	const run = args => tool.execute("id", args, undefined, undefined, ctx);
+	for (const args of [{}, { agent: "worker" }, { command: "test" }, { command: "test", agent: "worker", task: "test" }]) {
+		assert.equal((await run(args)).isError, true);
+	}
+	assert.equal((await run({ agent: "worker", task: "test" })).content[0].text, "done");
+	assert.equal(messages.length, 0);
 });

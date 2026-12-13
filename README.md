@@ -252,6 +252,7 @@ Remaining bundled extensions:
 | `claude-rules.ts` | Scans `.claude/rules/**/*.md` and lists available rule files in the system prompt for on-demand reading |
 | `questionnaire.ts` | Interactive single-question list and multi-question tabbed `questionnaire` tool |
 | `todo.ts` | Branch-aware `todo` tool stored in session entries, plus `/todos` viewer |
+| `background.ts` | Let the model run an independent Bash command or one user subagent while other work continues. Results wake idle TUI/RPC sessions or queue behind active work. Print/JSON sessions wait for the result. |
 | `notify.ts` | Terminal notification on completion via OSC 777, OSC 99, or Windows toast |
 | `titlebar-spinner.ts` | Braille spinner in the terminal title bar while the agent is running |
 
@@ -287,6 +288,7 @@ Optional environment variables: `DEEPSEEK_API_KEY`, `TAVILY_API_KEY`, `INTERACTI
 | `/remember [-g] <note>` / `/memory [edit \| edit-global]` | Add, view, or edit project and global persistent memory |
 | `/plan` (`Ctrl+Alt+P`, `--plan`) / `/plan-todos` | Toggle plan mode or view extracted plan steps |
 | `/todos` | View the branch-local todo list |
+| `/jobs`, `/jobs stop <id>` or `/jobs stop all` | List or cancel background tasks. Aborting an active turn, switching branches in the session tree, reloading, or exiting cancels outstanding tasks. |
 | `/handoff <goal>` | Generate a handoff prompt from current session state into a new session |
 | `/fold` (`Ctrl+Alt+F`) | Fold or expand pasted blocks in the editor or long user messages in chat |
 | `/history` | Toggle keeping pre-compaction messages visible in local scrollback |
@@ -304,6 +306,7 @@ Run the regression suite with Node.js 22.18+ and Pi's installed dependencies:
 bash tests/verify.sh
 # or target a specific installed Pi release
 bash tests/verify.sh 1.10.0
+node --test tests/background-rpc.mjs
 ```
 
 [`tests/verify.sh`](tests/verify.sh) copies the extensions, agents, and tests into a temporary directory.

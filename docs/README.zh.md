@@ -149,6 +149,7 @@ pi install git+https://github.com/ThomasZB/pi-config.git
 | `claude-rules.ts` | 扫描 `.claude/rules/**/*.md` 并把可用规则文件列表注入系统提示词，由模型按需读取 |
 | `questionnaire.ts` | 提供单题列表与多题标签页交互问答工具 `questionnaire` |
 | `todo.ts` | 状态保存在会话分支中的 `todo` 工具与 `/todos` 查看命令 |
+| `background.ts` | 模型可以把独立的 Bash 命令或单个用户级子代理放到后台。结果会唤醒空闲的 TUI/RPC 会话，忙时排队。Print 和 JSON 模式会等待结果。 |
 | `notify.ts` | 任务完成时发送终端通知（OSC 777、OSC 99 或 Windows toast） |
 | `titlebar-spinner.ts` | 代理运行期间在终端标题栏显示旋转进度指示 |
 
@@ -178,6 +179,7 @@ pi install git+https://github.com/ThomasZB/pi-config.git
 | `/remember [-g] <内容>` / `/memory [edit \| edit-global]` | 添加、查看或编辑项目与全局持久记忆 |
 | `/plan`（`Ctrl+Alt+P`、`--plan`） / `/plan-todos` | 切换规划模式或查看提取出的计划步骤 |
 | `/todos` | 查看当前分支的 Todo 列表 |
+| `/jobs`、`/jobs stop <编号>`、`/jobs stop all` | 查看或取消后台任务。中断正在执行的回合、切换会话树分支、重新加载或退出会取消未完成的任务。 |
 | `/handoff <目标>` | 基于当前会话提炼移交提示词并开启新会话 |
 | `/fold`（`Ctrl+Alt+F`） | 展开或折叠输入框粘贴块与对话中的长用户输入 |
 | `/history` | 切换压缩后是否在本地滚动区保留完整历史 |
@@ -195,6 +197,7 @@ pi install git+https://github.com/ThomasZB/pi-config.git
 bash tests/verify.sh
 # 或指定已安装的 Pi 版本
 bash tests/verify.sh 1.10.0
+node --test tests/background-rpc.mjs
 ```
 
 [`tests/verify.sh`](../tests/verify.sh) 会把扩展、代理定义和测试脚本复制到临时目录中，链接 `$PI_CODING_AGENT_DIR/install/releases/<version>/node_modules`（可用 `PI_NODE_MODULES` 覆盖）；在找到 `tsc`（或设置了 `TSC_BIN`）时先执行 `tsc --noEmit --strict` 类型检查，随后使用模拟 `pi` 子进程运行离线回归测试，不调用真实模型。
