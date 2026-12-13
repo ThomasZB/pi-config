@@ -207,6 +207,7 @@ pi install git+https://github.com/ThomasZB/pi-config.git
 | `/history` | 切换压缩后是否在本地滚动区保留完整历史 |
 | `/compact-tools` | 切换命令合并卡片与活动动画 |
 | `/pretty-md` | 切换终端富文本 Markdown 渲染 |
+| `/usage` | 刷新原生 `openai-codex` 订阅剩余额度，按本地时间显示重置时间。双行状态栏随回复更新，只显示服务端返回的周期，不后台轮询。会话 Token 和估算费用见 `/session`。 |
 | `/footer` | 切换双行遥测状态栏与默认状态栏 |
 | `/scout-and-plan <任务>`、`/implement <任务>`、`/implement-and-review <任务>` | 运行串联子代理工作流 |
 | `!vim`、`!htop`、`!git rebase -i`、`!i <命令>` | 挂起 TUI 运行原生交互式终端命令 |

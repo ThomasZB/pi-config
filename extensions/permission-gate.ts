@@ -25,7 +25,7 @@ import {
 	withFileMutationQueue,
 } from "@earendil-works/pi-coding-agent";
 
-const VALID_THINKING_LEVELS: readonly ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh"];
+const VALID_THINKING_LEVELS: readonly ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 /**
  * Commands that match these patterns trigger a safety review.

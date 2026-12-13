@@ -475,8 +475,65 @@ function renderSegmentedContextBar(
 	return `${theme.fg("borderMuted", "[")}${parts.join("")}${theme.fg("borderMuted", "]")}`;
 }
 
+type QuotaWindow = { period: string; remaining: number; reset: number };
+
+// Codex streams use primary/window_minutes; the usage endpoint uses primary_window/limit_window_seconds.
+function codexWindows(data: unknown): QuotaWindow[] {
+	if (!data || typeof data !== "object") return [];
+	const limits = data as Record<string, unknown>;
+	const windows: QuotaWindow[] = [];
+	for (const key of ["primary", "secondary"]) {
+		const w = (limits[key] ?? limits[key + "_window"]) as Record<string, number> | undefined;
+		if (!w) continue;
+		const minutes = w.window_minutes ?? w.limit_window_seconds / 60;
+		const used = w.used_percent;
+		const reset = w.reset_at * 1000;
+		if (!Number.isSafeInteger(minutes) || minutes <= 0 || !Number.isFinite(used) || used < 0 ||
+			!Number.isFinite(reset) || reset <= Date.now()) continue;
+		const period = minutes % 1440 === 0 ? `${minutes / 1440}d` : minutes % 60 === 0 ? `${minutes / 60}h` : `${minutes}m`;
+		windows.push({ period, remaining: Math.max(0, Math.round(100 - used)), reset });
+	}
+	return windows;
+}
+
+async function fetchCodexWindows(ctx: ExtensionContext) {
+	const model = ctx.model;
+	if (model?.provider !== "openai-codex" || !ctx.modelRegistry.isUsingOAuth(model)) return [];
+	const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
+	if (!auth.ok || !auth.apiKey) return [];
+	// Use the same workspace claim as Pi's Codex adapter. Never forward credentials to a custom base URL.
+	const claims = JSON.parse(Buffer.from(auth.apiKey.split(".")[1], "base64url").toString());
+	const account = claims["https://api.openai.com/auth"]?.chatgpt_account_id;
+	if (typeof account !== "string" || !account) return [];
+	const response = await fetch("https://chatgpt.com/backend-api/wham/usage", {
+		headers: { Authorization: `Bearer ${auth.apiKey}`, "ChatGPT-Account-Id": account },
+		redirect: "error", signal: AbortSignal.timeout(6000),
+	});
+	if (!response.ok) return [];
+	const body = await response.json() as { rate_limit?: unknown };
+	return codexWindows(body.rate_limit);
+}
+
 export default function prettyFooterExtension(pi: ExtensionAPI) {
 	let enabled = true;
+	let quota: QuotaWindow[] = [];
+	const currentQuota = () => quota.filter(w => w.reset > Date.now());
+	pi.on("provider_stream_event", event => {
+		if (event.provider !== "openai-codex") return;
+		const data = event.data as { type?: string; rate_limits?: unknown } | null;
+		if (data?.type === "codex.rate_limits") quota = codexWindows(data.rate_limits);
+	});
+	pi.on("after_provider_response", ({ headers }, ctx) => {
+		if (ctx.model?.provider !== "openai-codex") return;
+		const read = (key: string) => ({
+			used_percent: Number(headers[`x-codex-${key}-used-percent`] || undefined),
+			window_minutes: Number(headers[`x-codex-${key}-window-minutes`]),
+			reset_at: Number(headers[`x-codex-${key}-reset-at`]),
+		});
+		const windows = codexWindows({ primary: read("primary"), secondary: read("secondary") });
+		if (windows.length) quota = windows;
+	});
+	pi.on("model_select", () => { quota = []; });
 	let cachedStats: CachedStats | undefined;
 
 	function computeStats(ctx: ExtensionContext): CachedStats {
@@ -613,6 +670,7 @@ export default function prettyFooterExtension(pi: ExtensionAPI) {
 				const stats = computeStats(ctx);
 				right = "";
 				const metrics = [
+					...(model?.provider === "openai-codex" ? currentQuota().map(w => `${w.period} ${w.remaining}% left`) : []),
 					(stats.input || stats.output) && `↑${formatTokens(stats.input)} ↓${formatTokens(stats.output)}`,
 					stats.latestCacheHitRate !== undefined && `Cache ${stats.latestCacheHitRate.toFixed(0)}%`,
 					stats.cost > 0 && `$${stats.cost.toFixed(3)}`,
@@ -639,7 +697,28 @@ export default function prettyFooterExtension(pi: ExtensionAPI) {
 	};
 
 	pi.on("session_start", async (_event, ctx) => {
+		quota = [];
 		applyFooter(ctx);
+	});
+
+	pi.registerCommand("usage", {
+		description: "查看 Codex 订阅剩余额度和重置时间",
+		handler: async (_args, ctx) => {
+			if (ctx.model?.provider !== "openai-codex") {
+				ctx.ui.notify("请切换到 openai-codex 模型查看订阅额度。当前会话用量见 /session。", "info");
+				return;
+			}
+			const previous = quota;
+			const fresh = await fetchCodexWindows(ctx).catch(() => []);
+			if (fresh.length && quota === previous) quota = fresh;
+			const windows = currentQuota();
+			if (!windows.length) {
+				ctx.ui.notify("未获取到 Codex 额度，请检查登录状态或在下一次回复后重试。", "warning");
+				return;
+			}
+			const lines = windows.map(w => `${w.period} 剩余 ${w.remaining}% · ${new Date(w.reset).toLocaleString()} 重置`);
+			ctx.ui.notify([fresh.length ? "Codex 订阅额度" : "Codex 订阅额度（刷新失败，显示最近一次数据）", ...lines].join("\n"), "info");
+		},
 	});
 
 	pi.registerCommand("footer", {

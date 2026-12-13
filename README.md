@@ -316,6 +316,7 @@ Optional environment variables: `DEEPSEEK_API_KEY`, `TAVILY_API_KEY`, `INTERACTI
 | `/compact-tools` | Toggle grouped tool cards and activity indicators |
 | `Alt+C` / `/smart-copy` | [Copy a code block or reply](#copy-code-from-a-reply) |
 | `/pretty-md` | Toggle formatted terminal Markdown rendering |
+| `/usage` | Refresh remaining `openai-codex` subscription limits and show local reset times. The footer updates from replies without polling and shows only reported windows. For session tokens and estimated cost use `/session`. |
 | `/footer` | Toggle between the two-line telemetry footer and Pi's default footer |
 | `/scout-and-plan <task>`, `/implement <task>`, `/implement-and-review <task>` | Run chained subagent workflows |
 | `!vim`, `!htop`, `!git rebase -i`, `!i <cmd>` | Run interactive terminal programs by suspending the TUI |

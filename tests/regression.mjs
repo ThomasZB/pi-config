@@ -156,10 +156,13 @@ test("scout detects long repeated tool sequences without matching distinct reque
 	assert.equal(guard.check({ content: [{ type: "text", text: "done" }] }, 50), undefined);
 });
 
-async function dispatch(t, params, limits = {}, update) {
+async function dispatch(t, params, limits = {}, update, projectAgents = {}) {
 	const { records, tool } = register(subagent);
 	const cwd = mkdtempSync(resolve("dispatch-"));
-	mkdirSync(resolve(cwd, ".pi"));
+	mkdirSync(resolve(cwd, ".pi/agents"), { recursive: true });
+	for (const [name, config] of Object.entries(projectAgents)) {
+		writeFileSync(resolve(cwd, ".pi/agents", name + ".md"), `---\nname: ${name}\ndescription: Test agent\n${config}\n---\nTest`);
+	}
 	writeFileSync(resolve(cwd, ".pi/settings.json"), JSON.stringify({ fastModel: "test/fast", subagent: { scout: limits } }));
 	const ctx = { cwd, hasUI: false, model: { id: "parent", provider: "test" }, thinkingLevel: "high",
 		modelRegistry: { getAvailable: () => [], getAll: () => [],
@@ -222,6 +225,17 @@ test("scout uses the fast model while planner, reviewer and worker inherit the s
 	]);
 });
 
+test("subagents pass max from frontmatter and model suffix to Pi", async t => {
+	const chain = ["explicit", "suffix"].map(agent => ({ agent, task: "model" }));
+	const { result } = await dispatch(t, { chain, agentScope: "project" }, {}, undefined, {
+		explicit: "model: test/fast\nthinking: max",
+		suffix: "model: test/fast:max",
+	});
+	assert.deepEqual(result.details.results.map(r => r.messages.at(-1).content[0].text), [
+		"test/fast max", "test/fast max",
+	]);
+});
+
 test("turn cap stops a chain before the next agent starts", async t => {
 	const { result } = await dispatch(t, { chain: [{ agent: "scout", task: "repeat" }, { agent: "worker", task: "ok" }] }, { maxTurns: 2 });
 	assert.equal(result.details.results.length, 1);
@@ -231,6 +245,44 @@ test("turn cap stops a chain before the next agent starts", async t => {
 test("deadline kills a child ignoring SIGTERM", async t => {
 	const { result } = await dispatch(t, { agent: "scout", task: "hang" }, { timeoutSeconds: 1 });
 	assert.match(result.content[0].text, /timed out after 1s/);
+});
+
+test("Codex quota uses reported windows, not fixed primary/secondary labels", async t => {
+	const { hooks, commands } = register(prettyFooter);
+	let factory, note;
+	const reset_at = Math.floor(Date.now() / 1000) + 3600;
+	const model = { provider: "openai-codex", id: "test", contextWindow: 272000 };
+	const ctx = { model, hasUI: true, getContextUsage: noop,
+		ui: { setFooter: f => { factory = f; }, notify: msg => { note = msg; } },
+		sessionManager: { getSessionId: noop, getLeafId: noop, getEntries: () => [], getCwd: () => "/test", getSessionName: noop },
+		modelRegistry: { isUsingOAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true,
+			apiKey: "test." + Buffer.from(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "demo" } })).toString("base64url") + ".test" }) } };
+	await hooks.session_start({}, ctx);
+	const footer = factory({}, theme, { onBranchChange: noop, getGitBranch: noop, getExtensionStatuses: () => new Map(), getAvailableProviderCount: () => 1 });
+	const line = () => footer.render(120)[1];
+	const data = { type: "codex.rate_limits", rate_limits: { primary: { window_minutes: 10080, used_percent: 2, reset_at }, secondary: null } };
+	hooks.provider_stream_event({ provider: "openai-codex", data });
+	assert.match(line(), /7d 98% left/);
+	assert.doesNotMatch(line(), /5h/);
+	hooks.after_provider_response({ headers: { "x-codex-primary-window-minutes": "300", "x-codex-primary-used-percent": "100", "x-codex-primary-reset-at": String(reset_at) } }, ctx);
+	assert.match(line(), /5h 0% left/);
+	const fetchMock = t.mock.method(globalThis, "fetch", async () => Response.json({ rate_limit: {
+		primary_window: { limit_window_seconds: 18000, used_percent: 18, reset_at },
+		secondary_window: { limit_window_seconds: 604800, used_percent: 36, reset_at },
+	} }));
+	await commands.usage.handler("", ctx);
+	assert.match(note, /5h 剩余 82%.*重置\n7d 剩余 64%/);
+	assert.match(line(), /5h 82% left.*7d 64% left/);
+	fetchMock.mock.mockImplementation(async () => { throw Error("offline"); });
+	await commands.usage.handler("", ctx);
+	assert.match(note, /刷新失败/);
+	model.provider = "magpie";
+	await commands.usage.handler("", ctx);
+	assert.equal(fetchMock.mock.callCount(), 2);
+	assert.doesNotMatch(line(), /left/);
+	model.provider = "openai-codex";
+	hooks.model_select();
+	assert.doesNotMatch(line(), /left/);
 });
 
 test("footer budgets for the project, model and context before optional labels", async () => {
