@@ -14,7 +14,7 @@ import prettyFooter from "./extensions/pretty-footer.ts";
 import prettyUI from "./extensions/pretty-ui.ts";
 import { selectWindowsWithFastModel } from "./extensions/session-recall.ts";
 import subagent from "./extensions/subagent/index.ts";
-import { createScoutGuard } from "./extensions/subagent/scout-guard.ts";
+import scoutBudget, { createScoutGuard } from "./extensions/subagent/scout-guard.ts";
 import { copyOptions, smartCopy } from "./extensions/smart-copy.ts";
 import todo from "./extensions/todo.ts";
 
@@ -240,6 +240,46 @@ test("turn cap stops a chain before the next agent starts", async t => {
 	const { result } = await dispatch(t, { chain: [{ agent: "scout", task: "repeat" }, { agent: "worker", task: "ok" }] }, { maxTurns: 2 });
 	assert.equal(result.details.results.length, 1);
 	assert.match(result.details.results[0].errorMessage, /limit of 2 turns/);
+});
+
+test("scout reserves its final request and respects separate time and turn limits", () => {
+	const defaults = createScoutGuard({ timeoutSeconds: 2_147_484, idleTimeoutSeconds: 0 });
+	assert.deepEqual([defaults.timeoutSeconds, defaults.idleTimeoutSeconds, defaults.maxTurns], [600, 120, 50]);
+	for (const byTime of [true, false]) {
+		const handlers = {};
+		const flags = { "scout-turns": "3", "scout-wrap-at": String(Date.now() + 10000) };
+		scoutBudget({ registerFlag: noop, getFlag: key => flags[key], on: (name, hook) => { handlers[name] = hook; } });
+		const messages = [{ role: "system", toolsAdded: [{name: "read"}] }, { role: "user", content: "task" }];
+		handlers.turn_start({ turnIndex: 0 });
+		assert.equal(handlers.context_with_system({ messages }), undefined);
+		if (byTime) flags["scout-wrap-at"] = String(Date.now() - 1);
+		handlers.turn_start({ turnIndex: byTime ? 1 : 2 });
+		const final = handlers.context_with_system({ messages }).messages;
+		assert.deepEqual(final[0].toolsAdded, []);
+		assert.match(final.at(-1).content, /Finish now.*original task/);
+		assert.equal(messages[0].toolsAdded.length, 1);
+		assert.equal(messages.length, 2);
+	}
+});
+
+test("idle Scout returns partial text and source references without raw tool data", async t => {
+	const { result } = await dispatch(t, { agent: "scout", task: "partial" }, { timeoutSeconds: 5, idleTimeoutSeconds: 1 });
+	assert.equal(result.isError, true);
+	const text = result.content[0].text;
+	assert.match(text, /no progress for 1s/);
+	assert.match(text, /Partial output: found the bug/);
+	assert.match(text, /src\/other.ts:21, docs\/notes.md, src\/file.ts:7/);
+	assert.doesNotMatch(text, /private|raw|missing/);
+});
+
+test("streamed deltas extend the idle deadline", async t => {
+	const { result } = await dispatch(t, { agent: "scout", task: "streaming" }, { idleTimeoutSeconds: 1, timeoutSeconds: 4 });
+	assert.equal(result.content[0].text, "result 1");
+});
+
+test("continued streaming cannot extend the total deadline", async t => {
+	const hard = await dispatch(t, { agent: "scout", task: "streaming" }, { timeoutSeconds: 1 });
+	assert.match(hard.result.content[0].text, /timed out after 1s/);
 });
 
 test("deadline kills a child ignoring SIGTERM", async t => {
@@ -551,7 +591,7 @@ test("cancelled background work cannot wake a later conversation", async () => {
 	}
 });
 
-test("background lists latest snapshots, batches monitor events and lets the model cancel", async t => {
+test("background lists latest snapshots without waking the model during monitoring or cancellation", async t => {
 	t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
 	const { tool, messages } = register(background);
 	const work = Promise.withResolvers();
@@ -565,14 +605,13 @@ test("background lists latest snapshots, batches monitor events and lets the mod
 	emit("first second");
 	assert.match((await run({ action: "list" })).content[0].text, /first second/);
 	t.mock.timers.tick(1000);
-	assert.equal(messages.length, 1);
-	assert.match(messages[0].message.content, /first second/);
+	assert.equal(messages.length, 0);
 	emit("third");
 	t.mock.timers.tick(5000);
 	assert.equal((await run({ action: "stop", id: 1 })).isError, false);
 	assert.ok(options.signal.aborted);
 	t.mock.timers.tick(30000);
-	assert.equal(messages.length, 1);
+	assert.equal(messages.length, 0);
 	assert.match((await run({ action: "list" })).content[0].text, /No running/);
 });
 

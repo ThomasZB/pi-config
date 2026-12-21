@@ -4,7 +4,7 @@
   "defaultTools": ["+grep", "+find", "+ls", "+codemode"],
   "fastModel": "anthropic/claude-haiku-4-5",
   "subagent": {
-    "scout": { "timeoutSeconds": 300, "maxTurns": 50 }
+    "scout": { "timeoutSeconds": 600, "idleTimeoutSeconds": 120, "maxTurns": 50 }
   },
   "autoCompact": "80%",
   "web": {

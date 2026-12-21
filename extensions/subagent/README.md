@@ -164,13 +164,17 @@ Project agents override user agents with the same name when `agentScope: "both"`
 
 ## Scout limits and usage
 
-Each scout gets a separate five-minute deadline and 50 assistant turns, including in parallel tasks and chains. Override either positive integer in the user or project `settings.json` file. Project values take precedence.
+Each scout in a single task, parallel group or chain has an independent time and turn limit. Use positive integers in the user or project `settings.json`. Project values take precedence.
 
 ```json
-{ "subagent": { "scout": { "timeoutSeconds": 300, "maxTurns": 50 } } }
+{ "subagent": { "scout": { "timeoutSeconds": 600, "idleTimeoutSeconds": 120, "maxTurns": 50 } } }
 ```
 
-Repeated sequences of identical tool names and arguments stop the scout after three passes for 1–7 turns, or two passes for 8–24 turns. A stopped scout returns an error and its latest available text. Other agents keep their existing limits.
+- `timeoutSeconds` limits the entire run. At the first turn starting after 80% of this time or on the final allowed turn, Scout disables tools and asks the model to answer from existing evidence. A request already in progress can still reach the deadline.
+- `idleTimeoutSeconds` limits time without streamed model deltas, completed messages or tool activity. A silent tool can reach this limit. Set it at or above `timeoutSeconds` to use only the total deadline.
+- `maxTurns` counts assistant turns. Repeated sequences of identical tool names and arguments stop the scout after three passes for 1–7 turns, or two passes for 8–24 turns.
+
+A stopped scout returns an error with available partial answer text and up to eight recent source references from reads or search results. Other agents keep their existing limits.
 
 The session and footer include usage reported by children. The footer keeps the main conversation's turn count and latest cache hit rate.
 

@@ -228,9 +228,11 @@ Three workflow prompt templates in `prompts/` chain these agents: `/scout-and-pl
 `/implement <task>` (`scout -> planner -> worker`), and `/implement-and-review <task>`
 (`worker -> reviewer -> worker`).
 
-Each `scout` run defaults to 300 seconds and 50 turns (`subagent.scout.timeoutSeconds` and
-`subagent.scout.maxTurns` in `settings.json`), and stops early if it repeats identical tool-call
-sequences (3 passes for 1–7 turns, 2 passes for 8–24 turns). Subagent token usage and cost roll up
+Each `scout` gets 600 seconds and 50 turns by default. It stops after 120 seconds without model or
+tool progress, or if it repeats identical tool calls. At the next turn after 80% of the time has
+elapsed, or on the last allowed turn, it switches to answering with the evidence collected. If a
+limit interrupts the run, the error includes available partial text and source references.
+Subagent token usage and cost roll up
 into the session and footer, while the footer's turn count and latest cache hit rate reflect only the
 main conversation. See [`extensions/subagent/README.md`](extensions/subagent/README.md) for details.
 
@@ -241,7 +243,7 @@ Try asking “Run the slow tests while you investigate the recent changes. Follo
 In the TUI and RPC, a result starts a new turn when Pi is idle or queues behind active work. No polling is needed. Print and JSON sessions wait for the result instead.
 
 - The model can use `background({ action: "list" })` for running jobs and recent output, or `background({ action: "stop", id: 1 })` to cancel one without a follow-up.
-- For a sparse Bash event stream, `monitor: true` also delivers recent output while the command runs. Updates are batched (first after one second, then at most once per 30 seconds per job). Each update can trigger a model request, so filter noisy logs in the command first.
+- Bash progress updates the footer and the latest output shown by `action: "list"`. Even with `monitor: true`, progress does not wake the model.
 - Completion messages include up to 8,000 characters of output and a temporary file path for larger results. Pi’s own full-output file is reused when available.
 
 Use `/jobs` to see active tasks, `/jobs stop 1` to cancel a task, or `/jobs stop all` to cancel all. Tasks belong to the current session. Aborting an active turn, switching branches in the session tree, reloading, or exiting cancels pending tasks.
@@ -292,7 +294,7 @@ With `pi install` or an existing configuration, check these values in your own `
 - `autoCompact` accepts percentages or token counts. The example recommends `"80%"`. If omitted,
   Pi's native compaction settings apply. Use `"auto"` for the native threshold or `"off"` to
   disable automatic threshold compaction.
-- `subagent.scout` defaults to `{ "timeoutSeconds": 300, "maxTurns": 50 }`.
+- `subagent.scout` defaults to `{ "timeoutSeconds": 600, "idleTimeoutSeconds": 120, "maxTurns": 50 }`.
 - `web`: `{ "deepseekApiKeyEnv": "DEEPSEEK_API_KEY" }` (optional `tavilyApiKeyEnv` / `TAVILY_API_KEY`).
 - `microCompaction`: controls `smartSelection`, `deduplicateReads`, `cacheTtlMinutes`,
   `keepRecentToolSteps`, `minToolResultChars`, and cache ROI parameters.
@@ -333,13 +335,13 @@ Run the regression suite with Node.js 22.18+ and Pi's installed dependencies:
 bash tests/verify.sh
 # or target a specific installed Pi release
 bash tests/verify.sh 1.10.0
-node --test tests/background-rpc.mjs
+node --test tests/*-rpc.mjs
 ```
 
 [`tests/verify.sh`](tests/verify.sh) copies the extensions, agents, and tests into a temporary directory.
 It links the installed release's `node_modules` directory. Set `PI_NODE_MODULES` to override its path.
 If `tsc` is on your PATH or `TSC_BIN` points to it, the script runs a strict type check before the
-offline tests. The tests use a mock Pi subprocess and make no live model calls.
+offline tests. The separate integration tests use the installed Pi executable with a local mock provider. Neither suite calls a live model.
 
 ## Layout
 

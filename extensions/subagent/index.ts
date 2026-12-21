@@ -16,6 +16,7 @@ import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { AgentToolResult, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Api, Message, Model } from "@earendil-works/pi-ai";
 import {
@@ -30,7 +31,7 @@ import {
 import { Container, Markdown, Spacer, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { type AgentConfig, type AgentScope, discoverAgents } from "./agents.ts";
-import { createScoutGuard, type ScoutLimits } from "./scout-guard.ts";
+import { createScoutGuard, scoutProgress, type ScoutLimits } from "./scout-guard.ts";
 
 const MAX_PARALLEL_TASKS = 8;
 const MAX_CONCURRENCY = 4;
@@ -646,9 +647,15 @@ async function runSingleAgent(
 			args.push("--append-system-prompt", tmpPromptPath);
 		}
 
+		if (guard) {
+			const wrapAt = Date.now() + guard.timeoutSeconds * 1000 * 0.8;
+			args.push("-e", fileURLToPath(new URL("./scout-guard.ts", import.meta.url)),
+				"--scout-wrap-at", String(wrapAt), "--scout-turns", String(guard.maxTurns));
+		}
 		args.push(`Task: ${task}`);
 		signal?.throwIfAborted();
 		let limitReason: string | undefined;
+		let streamedText = "";
 
 		const exitCode = await new Promise<number>((resolve) => {
 			const invocation = getPiInvocation(args);
@@ -678,6 +685,9 @@ async function runSingleAgent(
 			const deadline = guard && setTimeout(() => {
 				stopAtLimit(`Scout timed out after ${guard.timeoutSeconds}s.`);
 			}, guard.timeoutSeconds * 1000);
+			const idle = guard && guard.idleTimeoutSeconds < guard.timeoutSeconds ? setTimeout(() => {
+				stopAtLimit(`Scout made no progress for ${guard.idleTimeoutSeconds}s (${activity}).`);
+			}, guard.idleTimeoutSeconds * 1000) : undefined;
 
 			const processLine = (line: string) => {
 				if (!line.trim()) return;
@@ -686,6 +696,22 @@ async function runSingleAgent(
 					event = JSON.parse(line);
 				} catch {
 					return;
+				}
+
+				if (guard && !limitReason) {
+					if (event.type === "message_update") {
+						const delta = event.assistantMessageEvent;
+						if (typeof delta?.delta === "string" && delta.delta) {
+							idle?.refresh();
+							if (delta.type === "text_delta" && streamedText.length < 4000) {
+								streamedText += delta.delta.slice(0, 4000 - streamedText.length);
+							}
+						}
+					} else if (event.type === "message_end" || event.type === "tool_execution_start" ||
+						event.type === "tool_execution_update" || event.type === "tool_execution_end") {
+						idle?.refresh();
+						if (event.message?.role === "assistant") streamedText = "";
+					}
 				}
 
 				// Emit state transitions only. No streamed text or reasoning is copied to status rows.
@@ -761,6 +787,7 @@ async function runSingleAgent(
 			proc.on("close", (code, killedBy) => {
 				if (buffer.trim()) processLine(buffer);
 				clearTimeout(deadline);
+				clearTimeout(idle);
 				clearTimeout(killTimer);
 				signal?.removeEventListener("abort", terminate);
 				if (killedBy) currentResult.errorMessage ??= `Subagent terminated by ${killedBy}`;
@@ -775,8 +802,7 @@ async function runSingleAgent(
 		if (limitReason) {
 			currentResult.exitCode = 1;
 			currentResult.stopReason = "error";
-			const partial = getFinalOutput(currentResult.messages);
-			currentResult.errorMessage = limitReason + (partial ? `\nPartial output: ${partial}` : "");
+			currentResult.errorMessage = limitReason + scoutProgress(currentResult.messages, streamedText || getFinalOutput(currentResult.messages));
 		}
 		return currentResult;
 	} finally {

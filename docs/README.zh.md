@@ -140,7 +140,9 @@ pi install git+https://github.com/ThomasZB/pi-config.git
 
 `prompts/` 下提供 3 个串联模板命令：`/scout-and-plan <任务>`、`/implement <任务>`（`scout -> planner -> worker`）和 `/implement-and-review <任务>`（`worker -> reviewer -> worker`）。
 
-每个 `scout` 默认限时 300 秒、最多 50 轮（可在 `settings.json` 中通过 `subagent.scout.timeoutSeconds` 和 `subagent.scout.maxTurns` 调整），连续重复完全相同的工具名和参数时会自动提前终止（长度为 1–7 轮的序列连续出现 3 次，或长度为 8–24 轮的序列连续出现 2 次）。子代理上报的 token 用量和费用会计入主会话与状态栏，状态栏的对话轮数和最近一次缓存命中率则只统计主会话。更多细节见 [`extensions/subagent/README.md`](../extensions/subagent/README.md)。
+每个 `scout` 默认限时 600 秒、最多 50 轮。模型和工具连续 120 秒没有进展，或重复执行相同的工具调用序列时，Scout 会提前停止。总时间用到 80% 后的下一轮，或进入最后一轮时，Scout 会停止调用工具，整理已有发现。触发限制时，错误信息会尽量保留已生成的回答、读过的文件和搜索命中位置。可在 `settings.json` 的 `subagent.scout` 中调整限制。
+
+子代理上报的 token 用量和费用会计入主会话与状态栏，状态栏的对话轮数和最近一次缓存命中率则只统计主会话。更多细节见 [`extensions/subagent/README.md`](../extensions/subagent/README.md)。
 
 ### 后台任务与自动唤醒
 
@@ -182,7 +184,7 @@ pi install git+https://github.com/ThomasZB/pi-config.git
 - `defaultTools` 添加 `["+grep", "+find", "+ls", "+codemode"]`。
 - `fastModel` 指定[辅助任务的默认轻量模型](#轻量模型)。
 - `autoCompact` 支持百分比或 token 数量。示例推荐 `"80%"`。未设置时沿用 Pi 原生压缩配置。设为 `"auto"` 可恢复原生阈值，设为 `"off"` 可关闭按阈值自动压缩。
-- `subagent.scout` 默认为 `{ "timeoutSeconds": 300, "maxTurns": 50 }`。
+- `subagent.scout` 默认为 `{ "timeoutSeconds": 600, "idleTimeoutSeconds": 120, "maxTurns": 50 }`。
 - `web`：`{ "deepseekApiKeyEnv": "DEEPSEEK_API_KEY" }`（可选配置 `tavilyApiKeyEnv` / `TAVILY_API_KEY`）。
 - `microCompaction`：控制 `smartSelection`、`deduplicateReads`、`cacheTtlMinutes`、`keepRecentToolSteps`、`minToolResultChars` 以及缓存 ROI 参数。
 
@@ -220,10 +222,10 @@ pi install git+https://github.com/ThomasZB/pi-config.git
 bash tests/verify.sh
 # 或指定已安装的 Pi 版本
 bash tests/verify.sh 1.10.0
-node --test tests/background-rpc.mjs
+node --test tests/*-rpc.mjs
 ```
 
-[`tests/verify.sh`](../tests/verify.sh) 会把扩展、代理定义和测试脚本复制到临时目录中，链接 `$PI_CODING_AGENT_DIR/install/releases/<version>/node_modules`（可用 `PI_NODE_MODULES` 覆盖）；在找到 `tsc`（或设置了 `TSC_BIN`）时先执行 `tsc --noEmit --strict` 类型检查，随后使用模拟 `pi` 子进程运行离线回归测试，不调用真实模型。
+[`tests/verify.sh`](../tests/verify.sh) 会把扩展、代理定义和测试脚本复制到临时目录中，链接 `$PI_CODING_AGENT_DIR/install/releases/<version>/node_modules`（可用 `PI_NODE_MODULES` 覆盖）；在找到 `tsc`（或设置了 `TSC_BIN`）时先执行 `tsc --noEmit --strict` 类型检查，随后使用模拟 `pi` 子进程运行离线回归测试。单独运行的集成测试使用本机 Pi 和本地模拟服务。两组测试均不调用真实模型。
 
 ## 目录
 

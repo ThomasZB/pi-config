@@ -22,6 +22,27 @@ if (task === "Task: progress") {
 	emit({ type: "tool_execution_start", toolCallId: "1", toolName: "read", args: { path: "/tmp/目录/main.ts" } });
 	emit({ type: "tool_execution_end", toolCallId: "1" });
 	message(2, false);
+} else if (task === "Task: partial") {
+	emit({ type: "message_end", message: { role: "assistant", content: [
+		{ type: "toolCall", id: "1", name: "read", arguments: { path: "src/file.ts", offset: 7 } },
+		{ type: "toolCall", id: "2", name: "read", arguments: { path: "missing.ts" } },
+	] } });
+	for (const id of ["1", "2"]) emit({ type: "message_end", message: {
+		role: "toolResult", toolCallId: id, toolName: "read", isError: id === "2", content: [{type: "text", text: "raw file body"}],
+	} });
+	emit({ type: "message_end", message: { role: "toolResult", toolCallId: "3", toolName: "grep",
+		content: [{ type: "text", text: "src/other.ts:21: raw search match" }] } });
+	emit({ type: "message_end", message: { role: "toolResult", toolCallId: "4", toolName: "bash",
+		content: [{ type: "text", text: "docs/notes.md\nraw shell output" }] } });
+	for (const [type, delta] of [["thinking_delta", "private"], ["text_delta", "found "], ["text_delta", "the bug"]])
+		emit({ type: "message_update", assistantMessageEvent: { type, delta } });
+	setInterval(() => emit({ type: "turn_start" }), 100);
+} else if (task === "Task: streaming") {
+	for (const type of ["thinking_delta", "toolcall_delta", "text_delta"]) {
+		await new Promise(resolve => setTimeout(resolve, 450));
+		emit({ type: "message_update", assistantMessageEvent: { type, delta: "chunk" } });
+	}
+	message(1, false);
 } else if (task === "Task: hang") {
 	process.on("SIGTERM", () => {});
 	setInterval(() => {}, 1000);
