@@ -14,7 +14,6 @@ interface Job {
 	preview: string;
 	fullOutputPath?: string;
 	activity: string;
-	timer?: NodeJS.Timeout;
 }
 
 interface OutputSnapshot {
@@ -94,18 +93,17 @@ export default function background(pi: ExtensionAPI) {
 		for (const [key, job] of jobs) {
 			if (id !== undefined && key !== id) continue;
 			jobs.delete(key);
-			clearTimeout(job.timer);
 			job.controller.abort();
 		}
 		status(ctx);
 	}
-	function deliver(id: number, name: string, text: string, status: "running" | "finished" | "failed" = "finished", durationMs?: number, triggerTurn = true, fullOutputPath?: string) {
+	function deliver(id: number, name: string, text: string, status: "finished" | "failed" = "finished", durationMs?: number, fullOutputPath?: string) {
 		const preview = text.trim();
 		pi.sendMessage({
 			customType: "background-result", display: true,
 			details: { id, name, status, durationMs, preview, fullOutputPath },
 			content: `Background #${id} (${name}) ${text}`,
-		}, { triggerTurn, deliverAs: "followUp" });
+		}, { triggerTurn: true, deliverAs: "followUp" });
 	}
 	pi.on("session_shutdown", (_, ctx) => cancel(ctx));
 	pi.on("session_tree", (_, ctx) => cancel(ctx));
@@ -128,7 +126,7 @@ export default function background(pi: ExtensionAPI) {
 		parameters: Type.Object({
 			action: Type.Optional(Type.Union([Type.Literal("list"), Type.Literal("stop")])),
 			id: Type.Optional(Type.Integer({ minimum: 1 })),
-			monitor: Type.Optional(Type.Boolean({ description: "Bash only: also wake on output while running (batched). Use for sparse event streams, not verbose logs." })),
+			monitor: Type.Optional(Type.Boolean({ description: "Bash only: keep the footer status updated while running. Completion is delivered automatically." })),
 			command: Type.Optional(Type.String({ description: "Bash command, or omit to delegate instead" })),
 			timeout: Type.Optional(Type.Number({ description: "Bash timeout in seconds" })),
 			agent: Type.Optional(Type.String({ description: "User subagent name" })),
@@ -168,7 +166,6 @@ export default function background(pi: ExtensionAPI) {
 			const job: Job = { label, kind: name, controller, started: Date.now(), preview: "", activity: "启动中" };
 			jobs.set(id, job);
 			status(ctx);
-			let nextUpdate = 0;
 			void ctx.executeTool(name, args, {
 				signal: controller.signal,
 				onUpdate(result) {
@@ -179,13 +176,6 @@ export default function background(pi: ExtensionAPI) {
 					const details = result.details as { activity?: unknown } | undefined;
 					job.activity = typeof details?.activity === "string" ? details.activity : job.kind === "subagent" ? "子 Agent 工作中" : "命令运行中";
 					status(ctx);
-					if (!monitor || !job.preview || job.timer) return;
-					// Coalesce bursts; a quick exit delivers only the final result.
-					job.timer = setTimeout(() => {
-						job.timer = undefined;
-						nextUpdate = Date.now() + 30_000;
-						deliver(id, name, `still running. Recent tool output:\n${job.preview}`, "running", Date.now() - job.started, true, job.fullOutputPath);
-					}, Math.max(1000, nextUpdate - Date.now()));
 				},
 			}).then(({ result, isError }) => {
 				if (!jobs.has(id)) return { text: "", status: "failed" as const, fullOutputPath: undefined };
@@ -197,9 +187,8 @@ export default function background(pi: ExtensionAPI) {
 				};
 			}, error => ({ text: `failed\n${String(error)}`, status: "failed" as const, fullOutputPath: undefined })).then(delivery => {
 				if (!jobs.delete(id)) return; // Cancelled or belongs to a previous session.
-				clearTimeout(job.timer);
 				status(ctx);
-				deliver(id, name, delivery.text, delivery.status, Date.now() - job.started, true, delivery.fullOutputPath ?? job.fullOutputPath);
+				deliver(id, name, delivery.text, delivery.status, Date.now() - job.started, delivery.fullOutputPath ?? job.fullOutputPath);
 			}).catch(error => ctx.ui.notify(String(error), "error"));
 			return reply(`Started #${id}. Its result will arrive automatically.`);
 		},

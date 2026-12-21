@@ -15,9 +15,8 @@ test('background wakes idle Pi, returns subagent output and respects bash hooks'
 	const requests = [];
 	const steps = new Map([
 		[1, { command: 'echo monitor-ready; while [ ! -f release ]; do sleep 0.05; done; printf shell-result', monitor: true, timeout: 10 }],
-		[3, { action: 'list' }],
-		[5, { agent: 'worker', task: 'check-fixture' }],
-		[7, { command: 'touch forbidden' }],
+		[3, { agent: 'worker', task: 'check-fixture' }],
+		[5, { command: 'touch forbidden' }],
 	]);
 	let children = 0;
 	let offered = [];
@@ -30,6 +29,7 @@ test('background wakes idle Pi, returns subagent output and respects bash hooks'
 		if (child) children++;
 		else requests.push(body.messages.at(-1));
 		const n = requests.length;
+		if (!child && n === 2) writeFileSync(join(root,'release'), '');
 		const step = !child && steps.get(n);
 		res.writeHead(200, { 'Content-Type': 'text/event-stream' });
 		const send = (delta, finish_reason = null) => res.write(`data: ${JSON.stringify({ id:'chatcmpl-test', model:body.model,
@@ -70,17 +70,15 @@ test('background wakes idle Pi, returns subagent output and respects bash hooks'
 		if (requests.length === 2) {
 			assert.match(JSON.stringify(requests[1]), /Started #1/);
 		} else if (requests.length === 4) {
-			assert.match(JSON.stringify(requests[2]), /still running.*monitor-ready/);
-			assert.match(JSON.stringify(requests[3]), /#1 .*monitor-ready/);
-			writeFileSync(join(root,'release'), '');
+			assert.match(JSON.stringify(requests[2]), /finished.*shell-result/);
+			assert.match(JSON.stringify(requests[3]), /Started #2/);
 		} else if (requests.length === 6) {
-			assert.match(JSON.stringify(requests[4]), /shell-result/);
-			assert.match(JSON.stringify(requests[5]), /Started #2/);
+			assert.match(JSON.stringify(requests[4]), /worker-result/);
+			assert.match(JSON.stringify(requests[5]), /Started #3/);
 		} else {
-			assert.equal(requests.length, 9, JSON.stringify(requests));
-			assert.equal(children, 1);
-			assert.match(JSON.stringify(requests[6]), /worker-result/);
-			assert.match(JSON.stringify(requests[8]), /fixture-denied/);
+			assert.equal(requests.length, 7, JSON.stringify(requests));
+			assert.doesNotMatch(JSON.stringify(requests), /still running/);
+			assert.match(JSON.stringify(requests[6]), /fixture-denied/);
 			assert.equal(existsSync(join(root,'forbidden')), false);
 			return;
 		}
