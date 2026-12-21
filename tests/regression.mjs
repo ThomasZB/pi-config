@@ -3,7 +3,7 @@ import { AssistantMessageComponent, getMarkdownTheme, ToolExecutionComponent } f
 import { Container, Markdown, ScrollView, visibleWidth } from "@earendil-works/pi-tui";
 import { stripVTControlCharacters } from "node:util";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import background from "./extensions/background.ts";
 import checkpoint from "./extensions/git-checkpoint.ts";
@@ -548,6 +548,51 @@ test("cancelled background work cannot wake a later conversation", async () => {
 		work.resolve({ result: { content: [{ type: "text", text: "late" }] } });
 		await new Promise(resolve => setImmediate(resolve));
 		assert.equal(messages.length, 0);
+	}
+});
+
+test("background lists latest snapshots, batches monitor events and lets the model cancel", async t => {
+	t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+	const { tool, messages } = register(background);
+	const work = Promise.withResolvers();
+	let options;
+	const ctx = { mode: "rpc", tools: [{ name: "bash" }], executeTool(_name, _args, opts) { options = opts; return work.promise; } };
+	const run = args => tool.execute("id", args, undefined, undefined, ctx);
+	assert.equal((await run({ action: "stop" })).isError, true);
+	await run({ command: "watch", monitor: true });
+	const emit = text => options.onUpdate({ content: [{ type: "text", text }] });
+	emit("first");
+	emit("first second");
+	assert.match((await run({ action: "list" })).content[0].text, /first second/);
+	t.mock.timers.tick(1000);
+	assert.equal(messages.length, 1);
+	assert.match(messages[0].message.content, /first second/);
+	emit("third");
+	t.mock.timers.tick(5000);
+	assert.equal((await run({ action: "stop", id: 1 })).isError, false);
+	assert.ok(options.signal.aborted);
+	t.mock.timers.tick(30000);
+	assert.equal(messages.length, 1);
+	assert.match((await run({ action: "list" })).content[0].text, /No running/);
+});
+
+test("large background results use a short tail and a recoverable file", async () => {
+	const { tool, messages } = register(background);
+	const text = "start" + "x".repeat(15000) + "end";
+	const result = { content: [{ type: "text", text }] };
+	const ctx = { mode: "rpc", tools: [{ name: "bash" }], async executeTool() { return { result }; } };
+	for (const path of [undefined, "/tmp/pi-existing.log"]) {
+		result.details = { fullOutputPath: path };
+		await tool.execute("id", { command: "build" }, undefined, undefined, ctx);
+		await new Promise(resolve => setImmediate(resolve));
+		const { content } = messages.pop().message;
+		assert.ok(content.length < 9000);
+		const file = content.match(/end\nFull output: (.+)$/)[1];
+		if (path) assert.equal(file, path);
+		else {
+			try { assert.equal(readFileSync(file, "utf8"), text); }
+			finally { rmSync(file); }
+		}
 	}
 });
 

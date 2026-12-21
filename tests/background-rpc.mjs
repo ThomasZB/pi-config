@@ -14,9 +14,10 @@ test('background wakes idle Pi, returns subagent output and respects bash hooks'
 	const root = mkdtempSync(join(tmpdir(), 'pi-wake-'));
 	const requests = [];
 	const steps = new Map([
-		[1, { command: 'while [ ! -f release ]; do sleep 0.05; done; printf shell-result', timeout: 10 }],
-		[3, { agent: 'worker', task: 'check-fixture' }],
-		[5, { command: 'touch forbidden' }],
+		[1, { command: 'echo monitor-ready; while [ ! -f release ]; do sleep 0.05; done; printf shell-result', monitor: true, timeout: 10 }],
+		[3, { action: 'list' }],
+		[5, { agent: 'worker', task: 'check-fixture' }],
+		[7, { command: 'touch forbidden' }],
 	]);
 	let children = 0;
 	let offered = [];
@@ -68,15 +69,18 @@ test('background wakes idle Pi, returns subagent output and respects bash hooks'
 		assert.ok(offered.includes('background'), JSON.stringify(offered));
 		if (requests.length === 2) {
 			assert.match(JSON.stringify(requests[1]), /Started #1/);
-			writeFileSync(join(root,'release'), '');
 		} else if (requests.length === 4) {
-			assert.match(JSON.stringify(requests[2]), /shell-result/);
-			assert.match(JSON.stringify(requests[3]), /Started #2/);
+			assert.match(JSON.stringify(requests[2]), /still running.*monitor-ready/);
+			assert.match(JSON.stringify(requests[3]), /#1 .*monitor-ready/);
+			writeFileSync(join(root,'release'), '');
+		} else if (requests.length === 6) {
+			assert.match(JSON.stringify(requests[4]), /shell-result/);
+			assert.match(JSON.stringify(requests[5]), /Started #2/);
 		} else {
-			assert.equal(requests.length, 7, JSON.stringify(requests));
+			assert.equal(requests.length, 9, JSON.stringify(requests));
 			assert.equal(children, 1);
-			assert.match(JSON.stringify(requests[4]), /worker-result/);
-			assert.match(JSON.stringify(requests[6]), /fixture-denied/);
+			assert.match(JSON.stringify(requests[6]), /worker-result/);
+			assert.match(JSON.stringify(requests[8]), /fixture-denied/);
 			assert.equal(existsSync(join(root,'forbidden')), false);
 			return;
 		}

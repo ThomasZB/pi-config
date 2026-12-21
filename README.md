@@ -238,7 +238,11 @@ main conversation. See [`extensions/subagent/README.md`](extensions/subagent/REA
 
 Try asking “Run the slow tests while you investigate the recent changes. Follow up on any failures.” The model can choose `background` for a Bash command or one user-level subagent. It uses the existing tool and its permission hooks. The corresponding tool must be enabled.
 
-In the TUI and RPC, a result starts a new turn when Pi is idle or queues behind active work. A completed task can therefore incur another model request. With no pending work, the extension never starts a turn. Print and JSON sessions wait for the result.
+In the TUI and RPC, a result starts a new turn when Pi is idle or queues behind active work. No polling is needed. Print and JSON sessions wait for the result instead.
+
+- The model can use `background({ action: "list" })` for running jobs and recent output, or `background({ action: "stop", id: 1 })` to cancel one without a follow-up.
+- For a sparse Bash event stream, `monitor: true` also delivers recent output while the command runs. Updates are batched (first after one second, then at most once per 30 seconds per job). Each update can trigger a model request, so filter noisy logs in the command first.
+- Completion messages include up to 8,000 characters of output and a temporary file path for larger results. Pi’s own full-output file is reused when available.
 
 Use `/jobs` to see active tasks, `/jobs stop 1` to cancel a task, or `/jobs stop all` to cancel all. Tasks belong to the current session. Aborting an active turn, switching branches in the session tree, reloading, or exiting cancels pending tasks.
 
