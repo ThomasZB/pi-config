@@ -150,6 +150,10 @@ pi install git+https://github.com/ThomasZB/pi-config.git
 
 在 TUI 和 RPC 中，每轮工具调用结束后，Pi 会把已完成的后台任务结果一起交给模型，无需轮询。如果任务在模型撰写最终答复时才完成，这批结果可能触发一次补充回答。会话空闲时，200 毫秒内到达的结果只唤醒模型一次。Print 和 JSON 模式会等待结果再退出。
 
+默认只在状态栏和 `action: "list"` 中展示进度。对于输出稀疏的 Bash 任务，可以启动时指定 `monitor: true`，或运行中调用 `background({ action: "subscribe", id: 1 })`。用 `action: "unsubscribe"` 和相同编号退订，不停止任务，也不影响完成通知。界面中也可使用 `/jobs subscribe 1` 和 `/jobs unsubscribe 1`。
+
+订阅发送变化后的最新输出快照，不保证逐条投递。首条等待 1 秒，同一任务后续通知至少间隔 30 秒，每批都可能触发模型请求。任务完成后只交付结果，不再发送尚未交付的进度。
+
 用 `/jobs` 查看运行中的任务，用 `/jobs stop 1` 取消指定任务，或用 `/jobs stop all` 全部取消。任务只在当前会话内有效。中断正在执行的回合、切换会话树分支、重新加载或退出时，插件会取消未完成的任务。
 
 ### 安全与辅助工具

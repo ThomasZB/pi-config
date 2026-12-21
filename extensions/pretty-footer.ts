@@ -628,8 +628,14 @@ export default function prettyFooterExtension(pi: ExtensionAPI) {
 				let left = theme.bold(truncateToWidth(project, Math.max(0, room - visibleWidth(right) - 2), "…"));
 				const branch = footerData.getGitBranch();
 				const session = ctx.sessionManager.getSessionName();
-				const statuses = Array.from(footerData.getExtensionStatuses()).sort(([a], [b]) => a.localeCompare(b));
-				for (const label of [branch ? theme.fg("muted", branch) : "", ...statuses.map(([, s]) => s), session && theme.fg("muted", session)]) {
+				const statuses = new Map(footerData.getExtensionStatuses());
+				const background = statuses.get("background");
+				if (background) {
+					statuses.delete("background");
+					const available = room - visibleWidth(left + dot) - visibleWidth(right) - 2;
+					if (available >= 7) left += dot + truncateToWidth(sanitizeStatusText(background), available, "…");
+				}
+				for (const label of [branch ? theme.fg("muted", branch) : "", ...Array.from(statuses).sort(([a], [b]) => a.localeCompare(b)).map(([, s]) => s), session && theme.fg("muted", session)]) {
 					if (!label) continue;
 					const candidate = left + dot + sanitizeStatusText(label);
 					if (fits(candidate, right)) left = candidate;

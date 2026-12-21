@@ -243,7 +243,8 @@ Try asking “Run the slow tests while you investigate the recent changes. Follo
 In the TUI and RPC, Pi passes completed results to the model together after the current tool calls finish. If a result arrives while the model is writing its final answer, Pi can continue once for that batch. When idle, Pi groups results that arrive within 200 ms and wakes once. No polling is needed. Print and JSON sessions wait for the result.
 
 - The model can use `background({ action: "list" })` for running jobs and recent output, or `background({ action: "stop", id: 1 })` to cancel one without a follow-up.
-- Bash progress updates the footer and the latest output shown by `action: "list"`. Even with `monitor: true`, progress does not wake the model.
+- By default, progress is visible in the footer and `action: "list"` without waking the model. For sparse Bash output, start with `monitor: true` or use `background({ action: "subscribe", id: 1 })`. Use `action: "unsubscribe"` with the same ID to silence progress without stopping the job. The TUI also accepts `/jobs subscribe 1` and `/jobs unsubscribe 1`.
+- Subscriptions send the latest output snapshot on change, not a lossless event stream. The first update waits one second; further updates are at least 30 seconds apart per job. Each batch can trigger a model request. Completion supersedes pending progress and is always delivered unless cancelled.
 - Completion messages include up to 8,000 characters of output and a temporary file path for larger results. Pi’s own full-output file is reused when available.
 
 Use `/jobs` to see active tasks, `/jobs stop 1` to cancel a task, or `/jobs stop all` to cancel all. Tasks belong to the current session. Aborting an active turn, switching branches in the session tree, reloading, or exiting cancels pending tasks.

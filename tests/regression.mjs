@@ -339,6 +339,10 @@ test("footer budgets for the project, model and context before optional labels",
 	const palette = { ...theme, fg: (color, text) => color === "error" ? `\x1b[31m${text}\x1b[39m` : text };
 	const footer = factory({}, palette, { onBranchChange: noop, getGitBranch: () => "feature/" + "x".repeat(55),
 		getExtensionStatuses: () => new Map([["plan", "计划\n模式"]]), getAvailableProviderCount: () => 2 });
+	const busy = factory({}, palette, { onBranchChange: noop, getGitBranch: () => "main",
+		getExtensionStatuses: () => new Map([["background", "后台 2 · #1 subagent 18s · 读取文件".repeat(3)]]),
+		getAvailableProviderCount: () => 2 });
+	assert.match(busy.render(60)[0], /后台 2.*….*model-1/);
 	for (let width = 1; width <= 160; width++) {
 		const lines = footer.render(width);
 		assert.equal(lines.length, 2);
@@ -577,7 +581,7 @@ test("cancelled background work cannot wake a later conversation", async () => {
 		const { tool, commands, hooks, messages } = register(background);
 		const work = Promise.withResolvers();
 		let signal;
-		const ctx = { mode: "tui", ui: { notify: noop }, tools: [{ name: "bash" }],
+		const ctx = { mode: "tui", isIdle: () => true, ui: { notify: noop }, tools: [{ name: "bash" }],
 			executeTool(_name, _args, options) { signal = options.signal; return work.promise; } };
 		await tool.execute("id", { command: "test" }, undefined, undefined, ctx);
 		hooks.agent_settled({ aborted: false }, ctx);
@@ -591,28 +595,108 @@ test("cancelled background work cannot wake a later conversation", async () => {
 	}
 });
 
-test("background lists latest snapshots without waking the model during monitoring or cancellation", async t => {
+test("Bash subscriptions batch latest output, throttle and drop queued progress on unsubscribe", async t => {
 	t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
-	const { tool, messages } = register(background);
-	const work = Promise.withResolvers();
+	const { tool, messages, commands } = register(background);
 	let options;
-	const ctx = { mode: "rpc", tools: [{ name: "bash" }], executeTool(_name, _args, opts) { options = opts; return work.promise; } };
+	const ctx = { mode: "rpc", isIdle: () => true, tools: [{ name: "bash" }], ui: { notify: noop },
+		executeTool(_name, _args, opts) { options = opts; return new Promise(noop); } };
 	const run = args => tool.execute("id", args, undefined, undefined, ctx);
-	assert.equal((await run({ action: "stop" })).isError, true);
-	await run({ command: "watch", monitor: true });
+	await run({ command: "watch" });
 	const emit = text => options.onUpdate({ content: [{ type: "text", text }] });
 	emit("first");
+	t.mock.timers.tick(40000);
+	assert.equal(messages.length, 0);
+	assert.match((await run({ action: "list" })).content[0].text, /first/);
+	await run({ action: "subscribe", id: 1 });
 	emit("first second");
-	assert.match((await run({ action: "list" })).content[0].text, /first second/);
+	emit("first second third");
 	t.mock.timers.tick(1000);
-	assert.equal(messages.length, 0);
-	emit("third");
-	t.mock.timers.tick(5000);
-	assert.equal((await run({ action: "stop", id: 1 })).isError, false);
+	t.mock.timers.tick(200);
+	assert.equal(messages.length, 1);
+	assert.match(messages[0].message.content, /second third/);
+	assert.equal(messages[0].opts.triggerTurn, true);
+	emit("first second third");
+	t.mock.timers.tick(1200);
+	emit("fourth");
+	t.mock.timers.tick(28800);
+	assert.equal(messages.length, 1);
+	await commands.jobs.handler("unsubscribe 1", ctx);
+	t.mock.timers.tick(500);
+	assert.equal(messages.length, 1);
+	assert.equal(options.signal.aborted, false);
+	await commands.jobs.handler("subscribe 1", ctx);
+	emit("fifth");
+	t.mock.timers.tick(1000);
+	t.mock.timers.tick(200);
+	assert.equal(messages.length, 2);
+	emit("sixth");
+	await run({ action: "stop", id: 1 });
 	assert.ok(options.signal.aborted);
-	t.mock.timers.tick(30000);
-	assert.equal(messages.length, 0);
-	assert.match((await run({ action: "list" })).content[0].text, /No running/);
+	t.mock.timers.tick(40000);
+	assert.equal(messages.length, 2);
+});
+
+test("completion supersedes pending monitor progress while busy or waiting for idle delivery", async t => {
+	t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+	for (const idle of [true, false]) {
+		const { tool, messages, hooks } = register(background);
+		const work = Promise.withResolvers();
+		const ctx = { mode: "rpc", isIdle: () => idle, tools: [{ name: "bash" }],
+			executeTool(_, __, opts) { opts.onUpdate({ content: [{ type: "text", text: "early" }] }); return work.promise; } };
+		await tool.execute("id", { command: "watch", monitor: true }, undefined, undefined, ctx);
+		t.mock.timers.tick(1050);
+		work.resolve({ result: { content: [{ type: "text", text: "done" }] } });
+		await new Promise(resolve => setImmediate(resolve));
+		t.mock.timers.tick(500);
+		const batch = idle ? messages.map(m => m.message) : hooks.turn_end({ outcome: "completed", entries: [] }).entries;
+		assert.deepEqual(batch.map(e => e.details.status), ["finished"]);
+	}
+});
+
+test("background renders nested subagent activity and bounds collapsed rows by terminal cells", async () => {
+	let render, opts, status;
+	const { tool } = register(background, { registerMessageRenderer: (_, fn) => { render = fn; } });
+	const ctx = { mode: "tui", hasUI: true, ui: { setStatus: (_, s) => { status = s; } },
+		tools: [{ name: "subagent" }], executeTool(_, __, o) { opts = o; return new Promise(noop); } };
+	const run = args => tool.execute("id", args, undefined, undefined, ctx);
+	await run({ agent: "worker", task: "check" });
+	try {
+		opts.onUpdate({ content: [], details: { results: [{ activity: "读取文件" }] } });
+		assert.match(status, /读取文件/);
+		assert.equal((await run({ action: "subscribe", id: 1 })).isError, true);
+	} finally { await run({ action: "stop", id: 1 }); }
+	assert.equal(status, undefined);
+	const msg = { details: { id: 3, name: "bash", status: "failed" },
+		content: "Background #3 (bash) failed. Tool output follows:\nfirst\n" + "测试".repeat(1800) + "end" };
+	const card = expanded => render(msg, { expanded, outputPad: 1 }, { ...theme, bg: (_, s) => s });
+	for (const width of [12, 36, 80]) {
+		const rows = card(false).render(width);
+		assert.ok(rows.length <= 2 && rows.every(row => visibleWidth(row) <= width));
+		assert.match(rows[0], /✗/);
+		assert.doesNotMatch(rows.join(""), /first/);
+	}
+	const local = card(false);
+	const click = { type: "click", button: "left", x: 2, y: 0 };
+	const move = { ...click, type: "move", screenX: 2, screenY: 3, width: 80, height: 2 };
+	const parent = new Container();
+	parent.addChild(local);
+	parent.render(80);
+	assert.doesNotMatch(local.render(80)[0], /Ctrl\+O/);
+	assert.equal(parent.handleMouse(move)?.render, true);
+	assert.match(local.render(80)[0], /点击展开/);
+	assert.equal(local.handleMouse(click)?.render, true);
+	assert.match(local.render(80)[0], /点击收起/);
+	const blank = new Container();
+	blank.render(80);
+	blank.handleMouse({ ...move, screenY: 7 });
+	assert.doesNotMatch(local.render(80)[0], /Ctrl\+O/);
+	assert.match(local.render(80).join(""), /first.*end/);
+	assert.match(card(false).render(80).join(""), /first.*end/); // rebuild
+	local.handleMouse(click);
+	assert.equal(local.render(80).length, 2);
+	assert.match(card(true).render(80).join(""), /first.*end/);
+	assert.equal(card(false).render(80).length, 2);
 });
 
 test("background delivers a burst once alongside the current turn's other entries", async () => {

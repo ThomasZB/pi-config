@@ -9,14 +9,20 @@ import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
 // Only model responses are scripted. Hold the first two jobs until Pi is idle.
-test('background wakes once for idle jobs and delivers busy results before the next request', { timeout: 25000 }, async t => {
+test('background wakes once for idle jobs and delivers busy results before the next request', { timeout: 25000 }, t => runFixture(t, false));
+test('monitored Bash wakes the model for output and delivers completion once after unsubscribe', { timeout: 30000 }, t => runFixture(t, true));
+
+async function runFixture(t, monitored) {
 	const root = mkdtempSync(join(tmpdir(), 'pi-wake-'));
 	const requests = [];
 	const releaseWorker = Promise.withResolvers();
 	const wait = 'while [ ! -f release ]; do sleep 0.02; done';
-	const steps = new Map([
+	const steps = monitored ? new Map([
+		[1, [{ command: `while [ ! -f release ]; do echo progress-"ready"; sleep 0.2; done; printf monitor-"done"`, monitor: true, timeout: 25 }]],
+		[3, [{ action: 'unsubscribe', id: 1 }]],
+	]) : new Map([
 		[1, [
-			{ command: `echo monitor-ready; ${wait}; printf shell-one`, monitor: true, timeout: 10 },
+			{ command: `echo monitor-ready; ${wait}; printf shell-one`, timeout: 10 },
 			{ command: `${wait}; printf shell-two`, timeout: 10 },
 		]],
 		[3, [{ agent: 'worker', task: 'check-fixture' }]],
@@ -73,6 +79,23 @@ test('background wakes once for idle jobs and delivers busy results before the n
 		if (event.type !== 'agent_settled') continue;
 		assert.ok(offered.includes('background'), JSON.stringify(offered));
 		const last = JSON.stringify(requests.at(-1));
+		if (monitored) {
+			if (requests.length === 2) {
+				assert.match(last, /Started #1/);
+			} else if (requests.length === 4) {
+				const progress = JSON.stringify(requests[2].at(-1));
+				assert.match(progress, /still running/);
+				assert.match(progress, /progress-ready/);
+				assert.match(JSON.stringify(requests[3].at(-1)), /Unsubscribed #1\./);
+				writeFileSync(join(root,'release'), '');
+			} else {
+				assert.equal(requests.length, 5);
+				assert.match(JSON.stringify(requests[4].at(-1)), /finished.*monitor-done/);
+				assert.equal((last.match(/monitor-done/g) ?? []).length, 1);
+				return;
+			}
+			continue;
+		}
 		if (requests.length === 2) {
 			assert.match(last, /Started #1.*Started #2/);
 			writeFileSync(join(root,'release'), '');
@@ -95,4 +118,4 @@ test('background wakes once for idle jobs and delivers busy results before the n
 		}
 	}
 	assert.fail('Pi exited before delivery');
-});
+}
