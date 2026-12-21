@@ -1,4 +1,4 @@
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { CustomMessageEntryDraft, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Box, Text } from "@earendil-works/pi-tui";
 import { randomUUID } from "node:crypto";
 import { writeFileSync } from "node:fs";
@@ -46,6 +46,8 @@ function outputText(snapshot: OutputSnapshot): string {
 /** Let Pi run its own tools, including their permission hooks, and deliver the result later. */
 export default function background(pi: ExtensionAPI) {
 	const jobs = new Map<number, Job>();
+	const completed: CustomMessageEntryDraft[] = [];
+	let wakeTimer: NodeJS.Timeout | undefined;
 	let sequence = 0;
 	let statusTimer: NodeJS.Timeout | undefined;
 
@@ -95,19 +97,36 @@ export default function background(pi: ExtensionAPI) {
 			jobs.delete(key);
 			job.controller.abort();
 		}
+		if (id === undefined) {
+			completed.length = 0;
+			clearTimeout(wakeTimer);
+			wakeTimer = undefined;
+		}
 		status(ctx);
 	}
-	function deliver(id: number, name: string, text: string, status: "finished" | "failed" = "finished", durationMs?: number, fullOutputPath?: string) {
-		const preview = text.trim();
-		pi.sendMessage({
-			customType: "background-result", display: true,
-			details: { id, name, status, durationMs, preview, fullOutputPath },
-			content: `Background #${id} (${name}) ${text}`,
-		}, { triggerTurn: true, deliverAs: "followUp" });
+
+	function wakeIfIdle(ctx: ExtensionContext) {
+		if (!completed.length || wakeTimer || !ctx.isIdle()) return;
+		wakeTimer = setTimeout(() => {
+			wakeTimer = undefined;
+			if (!ctx.isIdle()) return;
+			// Persist each result, but let only the last one start a run.
+			const batch = completed.splice(0);
+			batch.forEach((message, i) => pi.sendMessage(message, { triggerTurn: i === batch.length - 1 }));
+		}, 200);
 	}
+
+	pi.on("turn_end", event => {
+		if (!completed.length || event.outcome !== "completed") return;
+		// Pi reuses the next tool-loop request for all results from this turn.
+		return { entries: [...event.entries, ...completed.splice(0)], continue: true };
+	});
 	pi.on("session_shutdown", (_, ctx) => cancel(ctx));
 	pi.on("session_tree", (_, ctx) => cancel(ctx));
-	pi.on("agent_settled", (event, ctx) => { if (event.aborted) cancel(ctx); });
+	pi.on("agent_settled", (event, ctx) => {
+		if (event.aborted) cancel(ctx);
+		else wakeIfIdle(ctx);
+	});
 	pi.registerCommand("jobs", {
 		description: "查看后台任务 · /jobs stop <编号|all>",
 		async handler(args, ctx) {
@@ -121,7 +140,7 @@ export default function background(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "background",
 		label: "Background",
-		description: "Run a long bash command or one user subagent independently. Completion wakes you automatically; no polling needed. Use action=list for running jobs and recent output, or action=stop with id to cancel.",
+		description: "Run a long bash command or one user subagent independently. Results arrive automatically during your work or wake you when idle. No polling needed. Use action=list for running jobs and recent output, or action=stop with id to cancel.",
 		promptGuidelines: ["For longer investigations, follow useful leads within the user's scope. Independent checks can run in the background while you work on other parts."],
 		parameters: Type.Object({
 			action: Type.Optional(Type.Union([Type.Literal("list"), Type.Literal("stop")])),
@@ -188,7 +207,13 @@ export default function background(pi: ExtensionAPI) {
 			}, error => ({ text: `failed\n${String(error)}`, status: "failed" as const, fullOutputPath: undefined })).then(delivery => {
 				if (!jobs.delete(id)) return; // Cancelled or belongs to a previous session.
 				status(ctx);
-				deliver(id, name, delivery.text, delivery.status, Date.now() - job.started, delivery.fullOutputPath ?? job.fullOutputPath);
+				completed.push({
+					type: "custom_message", customType: "background-result", display: true,
+					content: `Background #${id} (${name}) ${delivery.text}`,
+					details: { id, name, status: delivery.status, durationMs: Date.now() - job.started,
+						preview: delivery.text.trim(), fullOutputPath: delivery.fullOutputPath ?? job.fullOutputPath },
+				});
+				wakeIfIdle(ctx);
 			}).catch(error => ctx.ui.notify(String(error), "error"));
 			return reply(`Started #${id}. Its result will arrive automatically.`);
 		},

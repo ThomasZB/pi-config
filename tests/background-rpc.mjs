@@ -8,15 +8,19 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
-// One user prompt. A real shell waits for idle, then its result prompts a real Pi child.
-// A denied command finishes while the parent is busy. Only model responses are scripted.
-test('background wakes idle Pi, returns subagent output and respects bash hooks', { timeout: 25000 }, async t => {
+// Only model responses are scripted. Hold the first two jobs until Pi is idle.
+test('background wakes once for idle jobs and delivers busy results before the next request', { timeout: 25000 }, async t => {
 	const root = mkdtempSync(join(tmpdir(), 'pi-wake-'));
 	const requests = [];
+	const releaseWorker = Promise.withResolvers();
+	const wait = 'while [ ! -f release ]; do sleep 0.02; done';
 	const steps = new Map([
-		[1, { command: 'echo monitor-ready; while [ ! -f release ]; do sleep 0.05; done; printf shell-result', monitor: true, timeout: 10 }],
-		[3, { agent: 'worker', task: 'check-fixture' }],
-		[5, { command: 'touch forbidden' }],
+		[1, [
+			{ command: `echo monitor-ready; ${wait}; printf shell-one`, monitor: true, timeout: 10 },
+			{ command: `${wait}; printf shell-two`, timeout: 10 },
+		]],
+		[3, [{ agent: 'worker', task: 'check-fixture' }]],
+		[5, [{ command: 'touch forbidden' }, { command: 'printf busy-result' }, { tool: 'bash', command: 'sleep 0.3' }]],
 	]);
 	let children = 0;
 	let offered = [];
@@ -26,17 +30,18 @@ test('background wakes idle Pi, returns subagent output and respects bash hooks'
 		const body = JSON.parse(data);
 		const child = JSON.stringify(body.messages.at(-1)).includes('Task: check-fixture');
 		if (!child && !requests.length) offered = body.tools?.map(tool => tool.function.name) ?? [];
-		if (child) children++;
-		else requests.push(body.messages.at(-1));
+		if (child) {
+			children++;
+			await releaseWorker.promise;
+		} else requests.push(body.messages);
 		const n = requests.length;
-		if (!child && n === 2) writeFileSync(join(root,'release'), '');
 		const step = !child && steps.get(n);
 		res.writeHead(200, { 'Content-Type': 'text/event-stream' });
 		const send = (delta, finish_reason = null) => res.write(`data: ${JSON.stringify({ id:'chatcmpl-test', model:body.model,
 			object:'chat.completion.chunk', created:1, choices:[{index:0, delta, finish_reason}] })}\n\n`);
 		if (step) {
-			send({ role:'assistant', tool_calls:[{index:0, id:`call_${n}`, type:'function',
-				function:{ name:'background', arguments:JSON.stringify(step) }}] });
+			send({ role:'assistant', tool_calls:step.map(({ tool = 'background', ...args }, index) => ({index, id:`call_${n}_${index}`, type:'function',
+				function:{ name:tool, arguments:JSON.stringify(args) }})) });
 			send({}, 'tool_calls');
 		} else {
 			send({ role:'assistant', content:child ? 'worker-result' : 'Done.' });
@@ -67,18 +72,24 @@ test('background wakes idle Pi, returns subagent output and respects bash hooks'
 		if (event.type === 'extension_error' || event.success === false) assert.fail(line);
 		if (event.type !== 'agent_settled') continue;
 		assert.ok(offered.includes('background'), JSON.stringify(offered));
+		const last = JSON.stringify(requests.at(-1));
 		if (requests.length === 2) {
-			assert.match(JSON.stringify(requests[1]), /Started #1/);
+			assert.match(last, /Started #1.*Started #2/);
+			writeFileSync(join(root,'release'), '');
 		} else if (requests.length === 4) {
-			assert.match(JSON.stringify(requests[2]), /finished.*shell-result/);
-			assert.match(JSON.stringify(requests[3]), /Started #2/);
-		} else if (requests.length === 6) {
-			assert.match(JSON.stringify(requests[4]), /worker-result/);
-			assert.match(JSON.stringify(requests[5]), /Started #3/);
+			assert.match(JSON.stringify(requests[2]), /finished.*shell-one/);
+			assert.match(JSON.stringify(requests[2]), /finished.*shell-two/);
+			assert.match(last, /Started #3/);
+			releaseWorker.resolve();
 		} else {
-			assert.equal(requests.length, 7, JSON.stringify(requests));
-			assert.doesNotMatch(JSON.stringify(requests), /still running/);
-			assert.match(JSON.stringify(requests[6]), /fixture-denied/);
+			assert.equal(requests.length, 6, 'finished jobs must not each start a follow-up');
+			assert.equal(children, 1);
+			assert.match(JSON.stringify(requests[4].at(-1)), /worker-result/);
+			assert.match(last, /Started #4.*Started #5/);
+			assert.match(last, /failed.*fixture-denied/);
+			assert.match(last, /finished.*busy-result/);
+			assert.doesNotMatch(last, /still running/);
+			assert.equal((last.match(/Background #\d+ \(/g) ?? []).length, 5);
 			assert.equal(existsSync(join(root,'forbidden')), false);
 			return;
 		}

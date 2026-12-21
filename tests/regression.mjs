@@ -615,15 +615,48 @@ test("background lists latest snapshots without waking the model during monitori
 	assert.match((await run({ action: "list" })).content[0].text, /No running/);
 });
 
-test("large background results use a short tail and a recoverable file", async () => {
+test("background delivers a burst once alongside the current turn's other entries", async () => {
+	const { tool, hooks, messages } = register(background);
+	const ctx = { mode: "rpc", isIdle: () => false, tools: [{ name: "bash" }],
+		async executeTool(_, { command }) { return { result: { content: [{ type: "text", text: command }] } }; } };
+	for (let i = 1; i <= 16; i++) await tool.execute("id", { command: String(i) }, undefined, undefined, ctx);
+	await new Promise(resolve => setImmediate(resolve));
+	const prior = { type: "custom", customType: "other-extension" };
+	const event = { entries: [prior], outcome: "completed" };
+	const batch = hooks.turn_end(event, ctx);
+	assert.equal(batch.continue, true);
+	assert.equal(batch.entries[0], prior);
+	assert.deepEqual(batch.entries.slice(1).map(e => e.details.id), Array.from({ length: 16 }, (_, i) => i + 1));
+	assert.equal(hooks.turn_end(event, ctx), undefined);
+	assert.equal(messages.length, 0);
+});
+
+test("background drops pending wakeups on abort or session change", async t => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	for (const boundary of ["session_shutdown", "session_tree", "agent_settled"]) {
+		const { tool, hooks, messages } = register(background);
+		const ctx = { mode: "rpc", isIdle: () => true, tools: [{ name: "bash" }],
+			async executeTool() { return { result: { content: [] } }; } };
+		await tool.execute("id", { command: "done" }, undefined, undefined, ctx);
+		await new Promise(resolve => setImmediate(resolve));
+		hooks[boundary]({ aborted: true }, ctx);
+		t.mock.timers.tick(1000);
+		assert.equal(messages.length, 0);
+		assert.equal(hooks.turn_end({ entries: [], outcome: "completed" }, ctx), undefined);
+	}
+});
+
+test("large background results use a short tail and a recoverable file", async t => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
 	const { tool, messages } = register(background);
 	const text = "start" + "x".repeat(15000) + "end";
 	const result = { content: [{ type: "text", text }] };
-	const ctx = { mode: "rpc", tools: [{ name: "bash" }], async executeTool() { return { result }; } };
+	const ctx = { mode: "rpc", isIdle: () => true, tools: [{ name: "bash" }], async executeTool() { return { result }; } };
 	for (const path of [undefined, "/tmp/pi-existing.log"]) {
 		result.details = { fullOutputPath: path };
 		await tool.execute("id", { command: "build" }, undefined, undefined, ctx);
 		await new Promise(resolve => setImmediate(resolve));
+		t.mock.timers.tick(200);
 		const { content } = messages.pop().message;
 		assert.ok(content.length < 9000);
 		const file = content.match(/end\nFull output: (.+)$/)[1];

@@ -240,7 +240,7 @@ main conversation. See [`extensions/subagent/README.md`](extensions/subagent/REA
 
 Try asking “Run the slow tests while you investigate the recent changes. Follow up on any failures.” The model can choose `background` for a Bash command or one user-level subagent. It uses the existing tool and its permission hooks. The corresponding tool must be enabled.
 
-In the TUI and RPC, a result starts a new turn when Pi is idle or queues behind active work. No polling is needed. Print and JSON sessions wait for the result instead.
+In the TUI and RPC, Pi passes completed results to the model together after the current tool calls finish. If a result arrives while the model is writing its final answer, Pi can continue once for that batch. When idle, Pi groups results that arrive within 200 ms and wakes once. No polling is needed. Print and JSON sessions wait for the result.
 
 - The model can use `background({ action: "list" })` for running jobs and recent output, or `background({ action: "stop", id: 1 })` to cancel one without a follow-up.
 - Bash progress updates the footer and the latest output shown by `action: "list"`. Even with `monitor: true`, progress does not wake the model.
