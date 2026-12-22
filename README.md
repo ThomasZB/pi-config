@@ -35,7 +35,7 @@ English | [中文](docs/README.zh.md)
 
 ### Compatibility
 
-Tested with Pi 1.8.0 and 1.10.0. Use a Truecolor terminal for the full color palette.
+Tested with Pi 1.8.0, 1.10.0, and 1.11.0. Use a Truecolor terminal for the full color palette.
 Some UI extensions depend on Pi internals, so check the editor and tool cards after an upgrade.
 The [regression suite](#testing) requires Node.js 22.18 or later.
 
@@ -335,7 +335,7 @@ Run the regression suite with Node.js 22.18+ and Pi's installed dependencies:
 ```bash
 bash tests/verify.sh
 # or target a specific installed Pi release
-bash tests/verify.sh 1.10.0
+bash tests/verify.sh 1.11.0
 node --test tests/*-rpc.mjs
 ```
 

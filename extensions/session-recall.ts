@@ -47,6 +47,7 @@ import {
 	type ExtensionContext,
 	getAgentDir,
 	SessionManager,
+	VERSION,
 	type SessionEntry,
 	withFileMutationQueue,
 } from "@earendil-works/pi-coding-agent";
@@ -675,11 +676,13 @@ interface CandidateWindow extends PinnedMicroEdit {
 	supersededBySeq?: number;
 }
 
+// Pi 1.11 made a leading @ literal in tool paths. CLI @file arguments are separate.
+const stripReadAtPrefix = /^1\.(?:\d|10)\./.test(VERSION);
+
 function normalizeReadPath(rawPath: unknown, cwd: string): string | undefined {
-	if (typeof rawPath !== "string") return undefined;
-	const trimmed = rawPath.trim().replace(/^@/, "");
-	if (!trimmed) return undefined;
-	return path.resolve(cwd, trimmed);
+	if (typeof rawPath !== "string" || !rawPath) return undefined;
+	const filename = stripReadAtPrefix ? rawPath.replace(/^@/, "") : rawPath;
+	return filename ? path.resolve(cwd, filename) : undefined;
 }
 
 function getActiveStartIndex(branch: SessionEntry[]): number {

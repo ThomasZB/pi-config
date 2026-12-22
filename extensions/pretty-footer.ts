@@ -540,8 +540,15 @@ export default function prettyFooterExtension(pi: ExtensionAPI) {
 		const sm = ctx.sessionManager;
 		const sessionId = sm.getSessionId();
 		const leafId = sm.getLeafId();
-		const entries = sm.getEntries();
-		const entryCount = entries.length;
+		// getEntryCount is available at runtime but absent from ReadonlySessionManager.
+		let entries: SessionEntry[] | undefined;
+		let entryCount: number;
+		if ("getEntryCount" in sm && typeof sm.getEntryCount === "function") {
+			entryCount = sm.getEntryCount();
+		} else {
+			entries = sm.getEntries();
+			entryCount = entries.length;
+		}
 
 		if (
 			cachedStats &&
@@ -560,7 +567,7 @@ export default function prettyFooterExtension(pi: ExtensionAPI) {
 		let turns = 0;
 		let latestCacheHitRate: number | undefined;
 
-		for (const entry of entries) {
+		for (const entry of entries ?? sm.getEntries()) {
 			const message = entry.type === "message" ? entry.message : undefined;
 			const usage = entry.type === "usage" || entry.type === "compaction" || entry.type === "branch_summary"
 				? entry.usage

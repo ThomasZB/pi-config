@@ -1,5 +1,5 @@
 import test from "node:test";
-import { AssistantMessageComponent, getMarkdownTheme, ToolExecutionComponent } from "@earendil-works/pi-coding-agent";
+import { AssistantMessageComponent, createReadTool, getMarkdownTheme, ToolExecutionComponent } from "@earendil-works/pi-coding-agent";
 import { Container, Markdown, ScrollView, visibleWidth } from "@earendil-works/pi-tui";
 import { stripVTControlCharacters } from "node:util";
 import assert from "node:assert/strict";
@@ -12,7 +12,7 @@ import plan from "./extensions/plan-mode/index.ts";
 import { extractTodoItems, extractDoneSteps, allStepsComplete } from "./extensions/plan-mode/utils.ts";
 import prettyFooter from "./extensions/pretty-footer.ts";
 import prettyUI from "./extensions/pretty-ui.ts";
-import { selectWindowsWithFastModel } from "./extensions/session-recall.ts";
+import sessionRecall, { selectWindowsWithFastModel } from "./extensions/session-recall.ts";
 import subagent from "./extensions/subagent/index.ts";
 import scoutBudget, { createScoutGuard } from "./extensions/subagent/scout-guard.ts";
 import { copyOptions, smartCopy } from "./extensions/smart-copy.ts";
@@ -79,6 +79,27 @@ test("smart copy bypasses picker for one block and supports history, digits, pla
 	assert.deepEqual(copied, ["  echo ok", "{}", "  echo ok", "Hello world", "**Hello** `world`"]);
 	await smartCopy(ctx, true, async () => { throw Error("denied"); });
 	assert.equal(notices.at(-1)[1], "error");
+});
+
+test("read deduplication follows Pi's handling of @ and spaces in file names", async () => {
+	const { hooks } = register(sessionRecall);
+	const content = [{ type: "text", text: "same contents\n".repeat(100) }];
+	const branch = [
+		{ id: "a", type: "message", message: { role: "assistant", content: [
+			{ type: "toolCall", id: "first", name: "read", arguments: { path: "types/a.ts" } },
+		] } },
+		{ id: "b", type: "message", message: { role: "toolResult", toolCallId: "first", toolName: "read", content } },
+	];
+	const ctx = { cwd: process.cwd(), sessionManager: {
+		getBranch: () => branch, getSessionId: () => "paths", getSessionFile: noop,
+	} };
+	const read = path => hooks.tool_result({ toolName: "read", toolCallId: "next", input: { path }, content }, ctx);
+	const tool = createReadTool(ctx.cwd, { operations: { access: noop, readFile: async path => Buffer.from(path) } });
+	for (const path of ["./types/a.ts", "@types/a.ts", " types/a.ts", "types/a.ts "]) {
+		const result = await tool.execute("probe", { path });
+		const sameFile = result.content[0].text === resolve(ctx.cwd, "types/a.ts");
+		assert.equal(Boolean((await read(path))?.details.deduplicatedFromSeq), sameFile, path);
+	}
 });
 
 test("session start clears the previous checkpoint", async () => {
@@ -354,6 +375,25 @@ test("footer budgets for the project, model and context before optional labels",
 	}
 	ctx.getContextUsage = () => ({ tokens: null, percent: null, contextWindow: 200000 });
 	assert.match(footer.render(80)[1], /–\/200k/);
+});
+
+test("footer avoids copying history on cache hits when Pi exposes the entry count", async () => {
+	const { hooks } = register(prettyFooter);
+	let factory, copies = 0;
+	const entries = [];
+	const ctx = {
+		hasUI: true, ui: { setFooter: fn => { factory = fn; } }, getContextUsage: noop,
+		sessionManager: { getCwd: process.cwd, getSessionName: noop, getLeafId: () => "leaf", getSessionId: () => "test",
+			getEntryCount: () => entries.length, getEntries: () => { copies++; return entries.slice(); } },
+	};
+	await hooks.session_start({}, ctx);
+	const bar = factory({}, theme, { onBranchChange: noop, getGitBranch: noop, getExtensionStatuses: () => new Map(), getAvailableProviderCount: () => 1 });
+	bar.render(100);
+	bar.render(90);
+	assert.equal(copies, 1);
+	entries.push({ type: "message", message: { role: "assistant" } });
+	assert.match(bar.render(100)[1], /1 turn/);
+	assert.equal(copies, 2);
 });
 
 function luminance(hex) {
