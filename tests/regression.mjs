@@ -246,6 +246,14 @@ test("scout uses the fast model while planner, reviewer and worker inherit the s
 	]);
 });
 
+test("worker inherits the session model and thinking; scout uses the fast model", async t => {
+	const tasks = ["worker", "scout"].map(agent => ({ agent, task: "model" }));
+	const { result } = await dispatch(t, { tasks });
+	assert.deepEqual(result.details.results.map(r => r.messages.at(-1).content[0].text), [
+		"test/parent high", "test/fast off",
+	]);
+});
+
 test("subagents pass max from frontmatter and model suffix to Pi", async t => {
 	const chain = ["explicit", "suffix"].map(agent => ({ agent, task: "model" }));
 	const { result } = await dispatch(t, { chain, agentScope: "project" }, {}, undefined, {

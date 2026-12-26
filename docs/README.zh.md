@@ -136,7 +136,9 @@ pi install git+https://github.com/ThomasZB/pi-config.git
 | `scout` | 快速探索代码库（`omitContextFiles: true`） | `fast`（`thinking: off`） | `read`、`grep`、`find`、`ls`、`bash`、`codemode` |
 | `planner` | 基于探索结论生成实施计划 | 当前会话模型 | `read`、`grep`、`find`、`ls` |
 | `reviewer` | 代码质量与安全性审查 | 当前会话模型 | `read`、`grep`、`find`、`ls`、`bash` |
-| `worker` | 隔离上下文中的通用实现代理 | 当前会话模型 | 默认工具集 |
+| `worker` | 独立负责诊断、实验、实现或验证 | 当前会话模型 | 默认工具集 |
+
+需要定位证据时用 Scout，需要独立解决问题时用 Worker。Worker 默认继承主模型和思考等级，共享工作目录，但不继承对话；委派时需要传递关键证据和边界。`subagent` 和 `background` 按角色选择代理，不支持单次指定模型。可在项目或用户设置中用 `subagent.models.worker` 覆盖 Worker 模型。
 
 `prompts/` 下提供 3 个串联模板命令：`/scout-and-plan <任务>`、`/implement <任务>`（`scout -> planner -> worker`）和 `/implement-and-review <任务>`（`worker -> reviewer -> worker`）。
 

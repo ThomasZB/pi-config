@@ -872,17 +872,18 @@ export default function (pi: ExtensionAPI) {
 		name: "subagent",
 		label: "Subagent",
 		description: [
-			"Delegate tasks to specialized subagents with isolated context.",
+			"Delegate by outcome. Built-in roles: scout locates code and evidence (fast, read-only); worker is your general-purpose counterpart for independent diagnosis, experiments, implementation and verification; planner proposes a plan; reviewer critiques changes without editing.",
+			"A worker defaults to your model and thinking level, with fresh conversation context but shared files. Pass relevant findings, constraints and scope.",
 			"Modes: single (agent + task), parallel (tasks array), chain (sequential with {previous} placeholder).",
 			`Default agent scope is "user" (from ${path.join(getAgentDir(), "agents")}).`,
 			`To enable project-local agents in ${CONFIG_DIR_NAME}/agents, set agentScope: "both" (or "project").`,
 		].join(" "),
 		promptSnippet:
-			"Delegate codebase exploration (scout), planning (planner), review (reviewer), or isolated tasks (worker) to subagents with isolated context",
+			"Delegate discovery (scout), end-to-end work (worker), planning (planner) or code review (reviewer)",
 		promptGuidelines: [
 			"For cross-module investigations or tasks requiring more than 3 files, you must delegate exploration to `subagent` with `agent: \"scout\"` first, even if you know the file paths.",
-			"Keep bulk reads and large exploratory outputs in the scout's isolated context, including after compaction. After scouting, read targeted line ranges directly for implementation or verification.",
-			"Use parallel scouts via `subagent` (`tasks`) when independent investigations would benefit from running together.",
+			"Keep bulk reads and large exploratory outputs in the scout's isolated context, including after compaction. Read only targeted ranges directly.",
+			"Scouting gathers context. For independent work that benefits from delegation, give a worker the outcome to own, not just files to inspect. Parallelize independent assignments with `tasks`; coordinate writes to shared files.",
 		],
 		parameters: SubagentParams,
 

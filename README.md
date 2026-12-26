@@ -222,7 +222,9 @@ compaction, `/tree` branch summaries, `scout`, smart micro-compaction, and Auto 
 | `scout` | Codebase exploration (`omitContextFiles: true`) | `fast` (`thinking: off`) | `read`, `grep`, `find`, `ls`, `bash`, `codemode` |
 | `planner` | Implementation plans from recon context | Session model | `read`, `grep`, `find`, `ls` |
 | `reviewer` | Code quality and security review | Session model | `read`, `grep`, `find`, `ls`, `bash` |
-| `worker` | General-purpose implementation in isolated context | Session model | Default tools |
+| `worker` | Independent diagnosis, experiments, implementation and verification | Session model | Default tools |
+
+Use a scout to locate evidence and a worker to own an outcome. A worker defaults to the session model and thinking level, with a fresh conversation but shared files. Pass relevant evidence and constraints. Both `subagent` and `background` select by role, not by per-call model. Set `subagent.models.worker` in project or user settings to override the worker model.
 
 Three workflow prompt templates in `prompts/` chain these agents: `/scout-and-plan <task>`,
 `/implement <task>` (`scout -> planner -> worker`), and `/implement-and-review <task>`

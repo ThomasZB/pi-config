@@ -103,7 +103,10 @@ async function runFixture(t, monitored) {
 			continue;
 		}
 		if (requests.length === 2) {
-			assert.match(JSON.stringify(requests[0]), /Start research automatically/);
+			const initial = JSON.stringify(requests[0]);
+			assert.match(initial, /Start research automatically/);
+			assert.match(initial, /scout.*end-to-end work.*worker/);
+			assert.doesNotMatch(initial, /Use parallel scouts/);
 			assert.match(last, /Started #1.*Started #2/);
 			assert.match(last, /Current research notes.*find fixture regression/);
 			writeFileSync(join(root,'release'), '');

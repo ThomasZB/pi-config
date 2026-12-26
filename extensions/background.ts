@@ -243,8 +243,8 @@ export default function background(pi: ExtensionAPI) {
 			monitor: Type.Optional(Type.Boolean({ description: "Bash only: wake on sparse output (batched, at most once per 30s per job). Use action=subscribe/unsubscribe with id to toggle without stopping." })),
 			command: Type.Optional(Type.String({ description: "Bash command, or omit to delegate instead" })),
 			timeout: Type.Optional(Type.Number({ description: "Bash timeout in seconds" })),
-			agent: Type.Optional(Type.String({ description: "User subagent name" })),
-			task: Type.Optional(Type.String({ description: "Task for the subagent" })),
+			agent: Type.Optional(Type.String({ description: "User-level agent: worker for independent work through verification, scout for discovery, planner for plans, reviewer for code review" })),
+			task: Type.Optional(Type.String({ description: "Outcome, relevant context and boundaries. The agent shares files, not your conversation." })),
 		}),
 		reachesTools: input => input.action ? [] : [typeof input.command === "string" ? "bash" : "subagent"],
 		async execute(_id, { command, timeout, agent, task, action, id: target, monitor, message }, signal, _update, ctx) {
