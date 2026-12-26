@@ -3,7 +3,9 @@ import { AssistantMessageComponent, createReadTool, getMarkdownTheme, ToolExecut
 import { Container, Markdown, ScrollView, visibleWidth } from "@earendil-works/pi-tui";
 import { stripVTControlCharacters } from "node:util";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import background from "./extensions/background.ts";
 import checkpoint from "./extensions/git-checkpoint.ts";
@@ -19,6 +21,9 @@ import { copyOptions, smartCopy } from "./extensions/smart-copy.ts";
 import todo from "./extensions/todo.ts";
 
 import { loadThemeFromPath, setThemeInstance } from "./node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/theme.js";
+
+// The suite itself may be launched by a worker.
+delete process.env.PI_CONFIG_SUBAGENT;
 
 const noop = () => {};
 const theme = { fg: (_, text) => text, bold: String, strikethrough: String };
@@ -102,17 +107,46 @@ test("read deduplication follows Pi's handling of @ and spaces in file names", a
 	}
 });
 
-test("session start clears the previous checkpoint", async () => {
-	const { hooks } = register(checkpoint, { exec: async () => ({ stdout: "ref", code: 0 }) });
-	let prompts = 0;
-	const ctx = { hasUI: true, sessionManager: { getLeafEntry: () => ({ id: "leaf" }) },
-		ui: { notify: noop, select: async () => { prompts++; } } };
+test("fork restores tracked files to the message it starts from and saves what it overwrites", async t => {
+	const repo = mkdtempSync(resolve(tmpdir(), "pi-checkpoint-"));
+	t.after(() => rmSync(repo, { recursive: true, force: true }));
+	const exec = async (command, args) => {
+		const { status, stdout, stderr } = spawnSync(command, args, { cwd: repo, encoding: "utf8",
+			env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" } });
+		return { code: status, stdout, stderr };
+	};
+	const git = async (...args) => (await exec("git", args)).stdout.trim();
+	const file = resolve(repo, "a.txt"), write = text => writeFileSync(file, text), read = () => readFileSync(file, "utf8");
+	await git("init", "-q");
+	write("base"); await git("add", "."); await git("commit", "-qm", "base");
+
+	const { hooks } = register(checkpoint, { exec });
+	const notes = [], entries = { u1: { parentId: null }, a1: { parentId: "u1" }, u2: { parentId: "a1" }, a2: { parentId: "u2" } };
+	let leaf, prompts = 0;
+	const ctx = { hasUI: true, sessionManager: { getLeafEntry: () => leaf && { id: leaf }, getEntry: id => entries[id] },
+		ui: { notify: text => notes.push(text), select: async (_, options) => { prompts++; return options[0]; } } };
+	// Pi starts a turn before it stores the message that asked for it.
 	await hooks.turn_start({}, ctx);
-	await hooks.session_before_fork({ entryId: "leaf" }, ctx);
-	assert.equal(prompts, 1);
+	write("one"); leaf = "a1";
+	await hooks.turn_start({}, ctx);
+	write("two");
+
+	await hooks.session_before_fork({ entryId: "a2", position: "at" }, ctx);
+	assert.equal(prompts, 0, "a clone keeps the code");
+	await hooks.session_before_fork({ entryId: "u2", position: "before" }, ctx);
+	assert.equal(read(), "one");
+	await exec("sh", ["-c", notes[0].split("Undo with: ")[1]]);
+	assert.equal(read(), "two");
+	assert.match(await git("stash", "list"), /before restoring a checkpoint/);
+
+	await git("commit", "-qam", "two");
+	await hooks.session_before_fork({ entryId: "u1", position: "before" }, ctx);
+	assert.equal(read(), "base", "a clean tree is a checkpoint too");
+	await exec("sh", ["-c", notes[1].split("Undo with: ")[1]]);
+	assert.equal(read(), "two");
 	await hooks.session_start({}, ctx);
-	await hooks.session_before_fork({ entryId: "leaf" }, ctx);
-	assert.equal(prompts, 1);
+	await hooks.session_before_fork({ entryId: "u2", position: "before" }, ctx);
+	assert.equal(prompts, 2);
 });
 
 test("judge omits reasoning where supported and chooses the lowest supported fallback", async () => {
@@ -161,6 +195,57 @@ test("memory queue returns each mutation's actual outcome", async () => {
 	const file = readFileSync(resolve(cwd, ".pi/MEMORY.md"), "utf8");
 	assert.match(file, /updated/);
 	assert.doesNotMatch(file, /first|second/);
+});
+
+test("the memory section stays as it was until a compaction; the user's own notes arrive as messages", async () => {
+	const { tool, hooks, commands, messages } = register(memory);
+	const cwd = mkdtempSync(resolve("memory-"));
+	const ctx = { cwd, ui: { notify: noop } };
+	const section = async () => {
+		const sections = {};
+		await hooks.before_agent_start({ systemPromptOptions: { sections } }, ctx);
+		return sections.persistent_memory;
+	};
+	await commands.remember.handler("before the first prompt", ctx);
+	assert.equal(messages.length, 0, "the first prompt will read it from the file");
+	const first = await section();
+	assert.match(first, /before the first prompt/);
+	await tool.execute("", { action: "add", content: "from the model" }, undefined, undefined, ctx);
+	await commands.remember.handler("from the user", ctx);
+	assert.equal(await section(), first);
+	assert.equal(messages.length, 1);
+	assert.match(messages[0].message.content, /from the user/);
+	hooks.session_compact({}, ctx);
+	assert.match(await section(), /from the model[^]*from the user/);
+});
+
+test("recall text goes into prompt sections and never replaces the prompt", async () => {
+	const { hooks } = register(sessionRecall);
+	const entries = [
+		{ type: "message", id: "u1", parentId: null, timestamp: new Date(0).toISOString(), message: { role: "user", content: "earlier question" } },
+		{ type: "message", id: "u2", parentId: "u1", timestamp: new Date(1).toISOString(), message: { role: "user", content: "kept question" } },
+		{ type: "compaction", id: "c1", parentId: "u2", timestamp: new Date(2).toISOString(), summary: "s", firstKeptEntryId: "u2", tokensBefore: 1 },
+	];
+	const ctx = { cwd: mkdtempSync(resolve("recall-")), sessionManager: {
+		getBranch: () => entries, getEntries: () => entries, getSessionId: () => "s1", getSessionFile: () => undefined,
+		getSessionDir: () => mkdtempSync(resolve("sessions-")), getLeafId: () => "c1" } };
+	const sections = { other: "kept", compacted_history_recall: "stale", project_session_continuity: "stale" };
+	assert.equal(await hooks.before_agent_start({ systemPrompt: "base", systemPromptOptions: { sections } }, ctx), undefined);
+	assert.equal(sections.other, "kept");
+	assert.match(sections.compacted_history_recall, /#1[^]*earlier question/);
+	assert.equal(sections.project_session_continuity, undefined);
+});
+
+test("plan mode runs read-only subagents and blocks the ones that write", async () => {
+	const { hooks, commands } = register(plan);
+	const ctx = { ui: { notify: noop, setStatus: noop, setWidget: noop, theme } };
+	const call = input => hooks.tool_call({ toolName: "subagent", input }, ctx);
+	assert.equal(await call({ agent: "worker", task: "x" }), undefined);
+	await commands.plan.handler("", ctx);
+	assert.equal(await call({ agent: "scout", task: "x" }), undefined);
+	assert.equal(await call({ tasks: [{ agent: "planner", task: "x" }, { agent: "reviewer", task: "y" }] }), undefined);
+	for (const input of [{ agent: "worker", task: "x" }, { tasks: [{ agent: "scout", task: "x" }, { agent: "worker", task: "y" }] },
+		{ chain: [{ agent: "worker", task: "x" }] }]) assert.equal((await call(input)).block, true);
 });
 
 test("unknown todo result still renders", () => {
@@ -263,6 +348,41 @@ test("subagents pass max from frontmatter and model suffix to Pi", async t => {
 	assert.deepEqual(result.details.results.map(r => r.messages.at(-1).content[0].text), [
 		"test/fast max", "test/fast max",
 	]);
+});
+
+test("subagents nest two layers; the second one cannot start more", async t => {
+	t.after(() => { delete process.env.PI_CONFIG_SUBAGENT; });
+	const depth = async () => (await dispatch(t, { agent: "worker", task: "depth" })).result.content[0].text;
+	assert.equal(await depth(), "1");
+	process.env.PI_CONFIG_SUBAGENT = "1";
+	assert.equal(await depth(), "2");
+	process.env.PI_CONFIG_SUBAGENT = "2";
+	assert.equal(register(subagent).tool, undefined);
+	assert.equal(register(background).tool, undefined);
+});
+
+test("long subagent output keeps its head, tail and a private file in every mode", async t => {
+	const long = { agent: "worker", task: "long" };
+	const check = (text, bound) => {
+		assert.ok(text.length < bound, `${text.length}`);
+		assert.match(text, /HEADx+\n\n\[\d+ of 80008 characters omitted\. Full text: [^\]]+\]\n\nx+TAIL/);
+		for (const [, file] of text.matchAll(/Full text: ([^\]]+)\]/g)) {
+			assert.equal(readFileSync(file, "utf8").length, 80_008);
+			if (process.platform !== "win32") assert.equal(statSync(file).mode & 0o777, 0o600);
+			rmSync(file);
+		}
+	};
+	check((await dispatch(t, long)).result.content[0].text, 31_000);
+	check((await dispatch(t, { tasks: [long, long, long] })).result.content[0].text, 62_000);
+	const { result } = await dispatch(t, { chain: [long, { agent: "worker", task: "echo {previous}" }] });
+	const passed = result.details.results[1].task;
+	assert.ok(passed.length < 31_000);
+	check(passed, 31_000);
+});
+
+test("a chain passes text with replacement patterns on unchanged", async t => {
+	const { result } = await dispatch(t, { chain: [{ agent: "worker", task: "patterns" }, { agent: "worker", task: "echo {previous}" }] });
+	assert.equal(result.details.results[1].task, "echo a $& b $' c $$");
 });
 
 test("turn cap stops a chain before the next agent starts", async t => {
@@ -625,11 +745,11 @@ test("pretty editor accepts bracketed paste and renders the text", async () => {
 });
 
 test("cancelled background work cannot wake a later conversation", async () => {
-	for (const action of ["stop 1", "stop all", "session_shutdown", "session_tree", "agent_settled"]) {
+	for (const action of ["stop 1", "stop all", "session_shutdown", "session_tree"]) {
 		const { tool, commands, hooks, messages } = register(background);
 		const work = Promise.withResolvers();
 		let signal;
-		const ctx = { mode: "tui", isIdle: () => true, ui: { notify: noop }, tools: [{ name: "bash" }],
+		const ctx = { mode: "tui", isIdle: () => true, ui: { notify: noop }, tools: [{ name: "bash" }], sessionManager: { getBranch: () => [] },
 			executeTool(_name, _args, options) { signal = options.signal; return work.promise; } };
 		await tool.execute("id", { command: "test" }, undefined, undefined, ctx);
 		hooks.agent_settled({ aborted: false }, ctx);
@@ -639,8 +759,46 @@ test("cancelled background work cannot wake a later conversation", async () => {
 		assert.equal(signal.aborted, true);
 		work.resolve({ result: { content: [{ type: "text", text: "late" }] } });
 		await new Promise(resolve => setImmediate(resolve));
-		assert.equal(messages.length, 0);
+		assert.equal(messages.length, action.startsWith("stop") ? 1 : 0);
+		if (!messages.length) continue;
+		assert.match(messages[0].message.content, /#1.*stopped by the user/, "the model still expects a result");
+		assert.equal(messages[0].opts.triggerTurn, false);
 	}
+});
+
+test("Esc keeps background work; its results wait for the user's next message", async t => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const { tool, hooks, messages } = register(background);
+	const works = [], signals = [];
+	const ctx = { mode: "tui", isIdle: () => true, ui: { notify: noop }, tools: [{ name: "bash" }],
+		executeTool(_name, _args, options) { signals.push(options.signal); works.push(Promise.withResolvers()); return works.at(-1).promise; } };
+	const finish = async i => {
+		works[i].resolve({ result: { content: [{ type: "text", text: `result ${i}` }] } });
+		await new Promise(resolve => setImmediate(resolve));
+		t.mock.timers.tick(1000);
+	};
+	for (const id of ["a", "b"]) await tool.execute(id, { command: "test" }, undefined, undefined, ctx);
+	hooks.agent_settled({ aborted: true }, ctx);
+	assert.ok(signals.every(signal => !signal.aborted));
+	await finish(0);
+	assert.match(messages[0].message.content, /result 0/);
+	assert.equal(messages[0].opts.triggerTurn, false);
+	hooks.agent_start({}, ctx);
+	hooks.agent_settled({ aborted: false }, ctx);
+	await finish(1);
+	assert.equal(messages[1].opts.triggerTurn, true);
+});
+
+test("moving in the session tree keeps the background work that branch started", async () => {
+	const { tool, hooks } = register(background);
+	const signals = {};
+	const ctx = { mode: "tui", isIdle: () => true, tools: [{ name: "bash" }],
+		sessionManager: { getBranch: () => [{ type: "message", message: { role: "toolResult", toolCallId: "before" } }] },
+		executeTool(_name, { command }, options) { signals[command] = options.signal; return new Promise(noop); } };
+	for (const id of ["before", "after"]) await tool.execute(id, { command: id }, undefined, undefined, ctx);
+	hooks.session_tree({}, ctx);
+	assert.equal(signals.before.aborted, false);
+	assert.equal(signals.after.aborted, true);
 });
 
 test("background mail is scoped to the running child; stop discards queued and late reports", async () => {
@@ -798,11 +956,11 @@ test("background delivers a burst once alongside the current turn's other entrie
 	assert.equal(messages.length, 0);
 });
 
-test("background drops pending wakeups on abort or session change", async t => {
+test("background drops pending wakeups on session change", async t => {
 	t.mock.timers.enable({ apis: ["setTimeout"] });
-	for (const boundary of ["session_shutdown", "session_tree", "agent_settled"]) {
+	for (const boundary of ["session_shutdown", "session_tree"]) {
 		const { tool, hooks, messages } = register(background);
-		const ctx = { mode: "rpc", isIdle: () => true, tools: [{ name: "bash" }],
+		const ctx = { mode: "rpc", isIdle: () => true, tools: [{ name: "bash" }], sessionManager: { getBranch: () => [] },
 			async executeTool() { return { result: { content: [] } }; } };
 		await tool.execute("id", { command: "done" }, undefined, undefined, ctx);
 		await new Promise(resolve => setImmediate(resolve));

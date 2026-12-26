@@ -7,7 +7,14 @@ function emit(event) {
 	process.stdout.write(JSON.stringify(event) + "\n");
 }
 function message(i, tools) {
-	const content = [{ type: "text", text: task === "Task: model" ? `${arg("--model")} ${arg("--thinking")}` : `result ${i}` }];
+	const special = {
+		"Task: model": `${arg("--model")} ${arg("--thinking")}`,
+		"Task: depth": process.env.PI_CONFIG_SUBAGENT,
+		"Task: long": `HEAD${"x".repeat(80_000)}TAIL`,
+		"Task: patterns": "a $& b $' c $$",
+	};
+	const text = task.startsWith("Task: echo ") ? task : special[task] ?? `result ${i}`;
+	const content = [{ type: "text", text }];
 	if (tools) content.push({ type: "toolCall", id: String(i), name: "read", arguments: { path: "file" } });
 	emit({ type: "message_end", message: { role: "assistant", provider: "fixture", model: "child", usage,
 		content, stopReason: tools ? "toolUse" : "stop" } });

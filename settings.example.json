@@ -11,7 +11,7 @@
     "deepseekApiKeyEnv": "DEEPSEEK_API_KEY"
   },
   "microCompaction": {
-    "enabled": true,
+    "enabled": false,
     "smartSelection": true,
     "deduplicateReads": true,
     "cacheTtlMinutes": 6,

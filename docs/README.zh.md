@@ -111,11 +111,11 @@ pi install git+https://github.com/ThomasZB/pi-config.git
 - **压缩后原文回溯**。手动或自动压缩后，系统提示词会列出已压缩条目的序号范围，以及其中最近的用户消息索引（最多 15 条）。模型可以通过 `session_recall` 搜索更早的消息和工具输出，也可按 `#seq` 读取指定条目的原文。
 - 跨会话项目连续性：自动索引同一工作目录（`cwd`）下的最近几次历史会话，新会话中可以用 `session_recall`（`session_id: "previous"` 或 `scope: "project"`）继续追查之前做过的工作。
 - 未改动 `read` 去重拦截：当模型重复读取仍在上下文中完整保留、且内容完全未变的文件时，直接在结果阶段替换为单行 `#seq` 引用，不改动已有前缀从而不破坏提示词缓存；若文件在外部被修改过，则完整放行新内容并将旧快照标为过期。
-- 缓存感知的窗口裁剪：收到新的用户输入（含运行中插话 `steer` 和追问 `followUp`）时，由 `fastModel` 审视当前打开的大工具输出摘要，折叠已经结束的排查日志，保留正在修改或对照的核心文件。每个候选都会做一次位置感知的后缀缓存回本计算：靠近队尾的输出重算代价低、可直接折叠；压在热缓存前缀前面的早期输出，则等到多轮节省收益大于缓存重写成本、或缓存闲置超过 `cacheTtlMinutes`（默认 6 分钟）自然过期后再折叠。折叠后仍保留首尾片段和 `#seq` 回溯指针。
+- 缓存感知的窗口裁剪（默认关闭）：`/recall compact` 整理一次，`/recall on` 改为自动整理。折叠会改写更早的消息，其后的提示词缓存随之失效；对于把推理绑定到前文的模型（GPT-6.2 及以后、Claude 5.x），其后的推理也会丢失。自动整理时，收到新的用户输入（含运行中插话 `steer` 和追问 `followUp`）时，由 `fastModel` 审视当前打开的大工具输出摘要，折叠已经结束的排查日志，保留正在修改或对照的核心文件。每个候选都会做一次位置感知的后缀缓存回本计算：靠近队尾的输出重算代价低、可直接折叠；压在热缓存前缀前面的早期输出，则等到多轮节省收益大于缓存重写成本、或缓存闲置超过 `cacheTtlMinutes`（默认 6 分钟）自然过期后再折叠。折叠后仍保留首尾片段和 `#seq` 回溯指针。
 
 ### 持久记忆
 
-`extensions/memory.ts` 在 `<cwd>/.pi/MEMORY.md`（项目级）和 `~/.pi/agent/MEMORY.md`（全局）保存 Markdown 记忆，非空内容会在会话启动时注入系统提示词，每个文件最多加载 200 行或 25 KB。模型通过 `memory` 工具读写并做去重和超限提示，用户也可以通过 `/remember [-g] <内容>` 和 `/memory [edit|edit-global]` 直接增删或编辑。
+`extensions/memory.ts` 在 `<cwd>/.pi/MEMORY.md`（项目级）和 `~/.pi/agent/MEMORY.md`（全局）保存 Markdown 记忆，非空内容会在会话启动时注入系统提示词，每个文件最多加载 200 行或 25 KB。系统提示词中的记忆在会话内保持不变，压缩后才重新读取；期间用户新增或编辑的内容会以消息形式告诉模型。模型通过 `memory` 工具读写并做去重和超限提示，用户也可以通过 `/remember [-g] <内容>` 和 `/memory [edit|edit-global]` 直接增删或编辑。
 
 ## 双模型分工、子代理与安全
 
@@ -138,7 +138,7 @@ pi install git+https://github.com/ThomasZB/pi-config.git
 | `reviewer` | 代码质量与安全性审查 | 当前会话模型 | `read`、`grep`、`find`、`ls`、`bash` |
 | `worker` | 独立负责诊断、实验、实现或验证 | 当前会话模型 | 默认工具集 |
 
-需要定位证据时用 Scout，需要独立解决问题时用 Worker。Worker 默认继承主模型和思考等级，共享工作目录，但不继承对话；委派时需要传递关键证据和边界。`subagent` 和 `background` 按角色选择代理，不支持单次指定模型。可在项目或用户设置中用 `subagent.models.worker` 覆盖 Worker 模型。
+需要定位证据时用 Scout，需要独立解决问题时用 Worker。任务能拆成互相独立的几部分，或还不知道该从哪里看起时，模型会委派；小的部分自己做。Worker 可以再委派一层，再下一层不能继续委派。Worker 默认继承主模型和思考等级，共享工作目录，但不继承对话；委派时需要传递关键证据和边界。`subagent` 和 `background` 按角色选择代理，不支持单次指定模型。可在项目或用户设置中用 `subagent.models.worker` 覆盖 Worker 模型。
 
 `prompts/` 下提供 3 个串联模板命令：`/scout-and-plan <任务>`、`/implement <任务>`（`scout -> planner -> worker`）和 `/implement-and-review <任务>`（`worker -> reviewer -> worker`）。
 
@@ -148,7 +148,7 @@ pi install git+https://github.com/ThomasZB/pi-config.git
 
 ### 自动研究模式
 
-遇到需要持续探索的大型问题，主模型可在接到任务时或执行途中自行进入研究模式，不用输入命令，也不匹配关键词。状态栏会显示「研究中」。模型用 `research` 更新目标、证据和未解问题，结束或换任务时关闭。最新焦点随会话分支保存，压缩或恢复会话后仍然可用，不传给其他会话和子代理。研究模式不增加权限，不定时唤醒，也不强制续跑。
+遇到需要持续探索的大型问题，主模型可在接到任务时或执行途中自行进入研究模式，不用输入命令，也不匹配关键词。状态栏会显示「研究中」。模型用 `research` 更新目标、证据和未解问题，结束或换任务时关闭。研究笔记留在对话中写下它的位置，压缩后把最新一条放在摘要之后。笔记随会话分支保存，恢复会话后仍然可用，不传给其他会话和子代理。研究模式不增加权限，不定时唤醒，也不强制续跑。
 
 在 TUI 和 RPC 中，后台子代理可以用 `report` 提前回报关键发现。主模型可用 `background({ action: "send", id: 1, message: "先检查失败样本" })` 调整方向。消息在回合边界交付，不打断正在执行的工具；子代理若已收尾，不保证能收到。通信只对运行中的任务有效，恢复研究焦点不会重启旧进程，无需轮询。
 
@@ -162,7 +162,9 @@ pi install git+https://github.com/ThomasZB/pi-config.git
 
 订阅发送变化后的最新输出快照，不保证逐条投递。首条等待 1 秒，同一任务后续通知至少间隔 30 秒，每批都可能触发模型请求。任务完成后只交付结果，不再发送尚未交付的进度。
 
-用 `/jobs` 查看运行中的任务，用 `/jobs stop 1` 取消指定任务，或用 `/jobs stop all` 全部取消。任务只在当前会话内有效。中断正在执行的回合、切换会话树分支、重新加载或退出时，插件会取消未完成的任务。
+完成通知最多包含 8,000 字符的 Bash 输出，或 30,000 字符的子代理回答；更长的结果会附上临时文件路径。
+
+用 `/jobs` 查看运行中的任务，用 `/jobs stop 1` 取消指定任务，或用 `/jobs stop all` 全部取消，模型会得知哪些任务被取消。任务只在当前会话内有效。按 Esc 只停止当前回合，后台任务继续运行，结果等到用户下次发消息时再处理，不会自行唤醒模型。切换会话树分支时，只取消不是由新分支启动的任务。重新加载或退出时，插件会取消所有未完成的任务。
 
 ### 安全与辅助工具
 
@@ -170,7 +172,7 @@ pi install git+https://github.com/ThomasZB/pi-config.git
 
 - **Auto Mode 命令审核**（`extensions/permission-gate.ts`，`/auto-mode`）。常规命令跳过模型审核。开启 Auto Mode 后，模型会结合当前工作目录和近期用户消息审核潜在风险命令。命中高危规则的命令始终需要批准。需要批准时，Pi 在交互界面请求用户确认，缺少交互界面时直接阻止执行。
 - **敏感路径写保护**（`extensions/protected-paths.ts`）。拦截对 `.git/`、`node_modules/`、`.env` 及 `.env.*` 的 `write` 和 `edit` 操作，允许 `.env.example`、`.env.sample`、`.env.template`、`.env.dist` 和 `.env.defaults`。
-- **规划模式**（`extensions/plan-mode/`，`/plan`、`Ctrl+Alt+P`、`--plan`）。禁用内置的 `write` 和 `edit`，用白名单过滤 `bash` 命令，保留其他已启用的工具。Pi 从最后一个 `Plan:` 段落提取编号步骤，通过 `[DONE:n]` 标记跟踪进度。用 `/plan-todos` 查看进度，详见[规划模式说明](../extensions/plan-mode/README.md)。
+- **规划模式**（`extensions/plan-mode/`，`/plan`、`Ctrl+Alt+P`、`--plan`）。禁用内置的 `write` 和 `edit`，用白名单过滤 `bash` 命令，子代理只能用 `scout`、`planner` 和 `reviewer`，保留其他已启用的工具。Pi 从最后一个 `Plan:` 段落提取编号步骤，通过 `[DONE:n]` 标记跟踪进度。用 `/plan-todos` 查看进度，详见[规划模式说明](../extensions/plan-mode/README.md)。
 
 其余内置扩展：
 
@@ -178,7 +180,7 @@ pi install git+https://github.com/ThomasZB/pi-config.git
 | :--- | :--- |
 | `web.ts` | 提供 `web_search` 和 `web_fetch` 工具，主走 DeepSeek Search/Fetch API（`DEEPSEEK_API_KEY`），搜索支持 Tavily（`TAVILY_API_KEY`）回退，抓取支持直连 HTTP 回退 |
 | `handoff.ts` | `/handoff <目标>` 从当前会话提炼已验证事实、改动验证状态、排除路径和下一步计划，生成新会话草稿 |
-| `git-checkpoint.ts` | 每轮修改前运行 `git stash create`（保留最近 50 个），`/fork` 时可选择恢复工作区代码 |
+| `git-checkpoint.ts` | 每轮开始前记下已跟踪文件的状态（保留最近 50 个），`/fork` 时可选择恢复。恢复前会先把当前改动存进 `git stash list`，未跟踪的文件保持不变 |
 | `interactive-shell.ts` | 拦截交互式 `!` 命令（如 `!vim`、`!htop`、`!git rebase -i`，或用 `!i <命令>` 强制交互模式），暂停 TUI 让原生终端接管 |
 | `claude-rules.ts` | 扫描 `.claude/rules/**/*.md` 并把可用规则文件列表注入系统提示词，由模型按需读取 |
 | `questionnaire.ts` | 提供单题列表与多题标签页交互问答工具 `questionnaire` |
@@ -199,7 +201,7 @@ pi install git+https://github.com/ThomasZB/pi-config.git
 - `autoCompact` 支持百分比或 token 数量。示例推荐 `"80%"`。未设置时沿用 Pi 原生压缩配置。设为 `"auto"` 可恢复原生阈值，设为 `"off"` 可关闭按阈值自动压缩。
 - `subagent.scout` 默认为 `{ "timeoutSeconds": 600, "idleTimeoutSeconds": 120, "maxTurns": 50 }`。
 - `web`：`{ "deepseekApiKeyEnv": "DEEPSEEK_API_KEY" }`（可选配置 `tavilyApiKeyEnv` / `TAVILY_API_KEY`）。
-- `microCompaction`：控制 `smartSelection`、`deduplicateReads`、`cacheTtlMinutes`、`keepRecentToolSteps`、`minToolResultChars` 以及缓存 ROI 参数。
+- `microCompaction`：`enabled`（默认 `false`）控制是否自动折叠，其余键控制 `smartSelection`、`deduplicateReads`、`cacheTtlMinutes`、`keepRecentToolSteps`、`minToolResultChars` 以及缓存 ROI 参数。
 
 可选环境变量：`DEEPSEEK_API_KEY`、`TAVILY_API_KEY`、`INTERACTIVE_COMMANDS` / `INTERACTIVE_EXCLUDE`（逗号分隔，覆盖 `interactive-shell.ts` 的交互式命令识别），以及 `PI_CODING_AGENT_DIR`。
 

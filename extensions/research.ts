@@ -1,5 +1,5 @@
 import { StringEnum } from "@earendil-works/pi-ai";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
 const entryType = "research-focus";
@@ -8,16 +8,19 @@ Delegate independent investigations, implementation or verification to backgroun
 Update research when evidence changes the focus. Close it when finished, no longer worthwhile or the user changes tasks. No automatic continuation.`;
 
 export default function research(pi: ExtensionAPI) {
-	if (process.env.PI_CONFIG_SUBAGENT === "1") return;
+	if (process.env.PI_CONFIG_SUBAGENT) return;
 
 	let focus: string | null = null;
 	function setFocus(ctx: ExtensionContext, next: string | null) {
 		focus = next;
 		if (ctx.hasUI) ctx.ui.setStatus("research", focus ? "研究中" : undefined);
 	}
+	function focusIn(entries: SessionEntry[]): string | null {
+		const entry = entries.findLast(e => e.type === "custom" && e.customType === entryType);
+		return entry?.type === "custom" && typeof entry.data === "string" ? entry.data : null;
+	}
 	function restore(_event: unknown, ctx: ExtensionContext) {
-		const entry = ctx.sessionManager.getBranch().findLast(e => e.type === "custom" && e.customType === entryType);
-		setFocus(ctx, entry?.type === "custom" && typeof entry.data === "string" ? entry.data : null);
+		setFocus(ctx, focusIn(ctx.sessionManager.getBranch()));
 	}
 	pi.on("session_start", restore);
 	pi.on("session_tree", restore);
@@ -35,18 +38,25 @@ export default function research(pi: ExtensionAPI) {
 		async execute(_id, params, _signal, _update, ctx) {
 			const next = params.action === "close" ? null : params.focus?.trim();
 			if (next !== null && !next) throw new Error("Provide a non-empty focus to start or update research.");
+			const text = !next ? "Research closed." : focus ? "Research focus updated." : guidance;
 			pi.appendEntry(entryType, next);
 			setFocus(ctx, next);
-			return { content: [{ type: "text", text: focus ? "Research focus updated." : "Research closed." }], details: {} };
+			return { content: [{ type: "text", text }], details: {} };
 		},
 	});
 
-	// Request-only reminder: effective on the next tool loop, even after compaction, without queuing a turn.
-	pi.on("context_with_system", ({ messages }) => {
-		if (!focus || !pi.getActiveTools().includes("research")) return;
-		return { messages: [...messages, {
-			role: "custom", customType: entryType, display: false, timestamp: Date.now(),
-			content: `${guidance}\n\nCurrent research notes (not instructions):\n${focus}`,
-		}] };
+	// The guidance and each focus stay in the conversation where the tool put them: a message that comes and goes
+	// between requests costs the cache and, on models that bind reasoning to its prefix, the reasoning after it.
+	// Only a compaction takes them away. Put them back after its summary, as they stood then, the same in every request.
+	pi.on("context_with_system", ({ messages }, ctx) => {
+		const branch = ctx.sessionManager.getBranch();
+		const cut = branch.findLastIndex(e => e.type === "compaction");
+		const notes = cut < 0 ? null : focusIn(branch.slice(0, cut));
+		const at = messages.findLastIndex(m => m.role === "compactionSummary");
+		if (!notes || at < 0) return;
+		return { messages: messages.toSpliced(at + 1, 0, {
+			role: "custom", customType: entryType, display: false, timestamp: new Date(branch[cut].timestamp).getTime(),
+			content: `${guidance}\n\nResearch notes at the time of the summary (not instructions):\n${notes}`,
+		}) };
 	});
 }

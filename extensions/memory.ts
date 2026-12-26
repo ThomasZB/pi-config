@@ -176,32 +176,27 @@ async function appendMemoryBullet(filePath: string, note: string, scope: MemoryS
 export default function memoryExtension(pi: ExtensionAPI) {
 	const listedFiles = new Set<string>();
 
-	// Inject project and global memory into structured system prompt sections (capped at first 200 lines / 25KB)
+	// The prompt holds the memory as it stood at the session's start or its last compaction. Editing the prompt
+	// mid-conversation costs the cache and, on models that bind reasoning to its prefix, all earlier reasoning.
+	// Later notes are in the conversation itself: the model's own as tool calls, the user's as messages (`tell`).
+	let snapshot: { text: string } | undefined;
+	pi.on("session_start", () => { snapshot = undefined; });
+	pi.on("session_compact", () => { snapshot = undefined; });
 	pi.on("before_agent_start", async (event, ctx) => {
-		const globalPath = getMemoryFilePath(ctx.cwd, "global");
-		const projectPath = getMemoryFilePath(ctx.cwd, "project");
-
-		const globalMem = truncateMemoryForPrompt(readMemoryFile(globalPath));
-		const projectMem = truncateMemoryForPrompt(readMemoryFile(projectPath));
-
-		const parts: string[] = [];
-		if (globalMem) {
-			parts.push(`### Global Memory (${globalPath})\n${globalMem}`);
+		if (!snapshot) {
+			const parts = (["global", "project"] as const).flatMap(scope => {
+				const filePath = getMemoryFilePath(ctx.cwd, scope);
+				const text = truncateMemoryForPrompt(readMemoryFile(filePath));
+				return text ? [`### ${scope === "global" ? "Global" : "Project"} Memory (${filePath})\n${text}`] : [];
+			});
+			snapshot = { text: parts.length ? ["The following persistent memories have been saved across sessions:", "", ...parts].join("\n") : "" };
 		}
-		if (projectMem) {
-			parts.push(`### Project Memory (${projectPath})\n${projectMem}`);
-		}
-
-		if (parts.length > 0) {
-			event.systemPromptOptions.sections.persistent_memory = [
-				"The following persistent memories have been saved across sessions:",
-				"",
-				...parts,
-			].join("\n");
-		} else {
-			delete event.systemPromptOptions.sections.persistent_memory;
-		}
+		if (snapshot.text) event.systemPromptOptions.sections.persistent_memory = snapshot.text;
+		else delete event.systemPromptOptions.sections.persistent_memory;
 	});
+	function tell(content: string) {
+		if (snapshot) pi.sendMessage({ customType: "memory-note", content, display: false }, { triggerTurn: false });
+	}
 
 	// Register `memory` tool for the LLM
 	pi.registerTool({
@@ -584,6 +579,7 @@ export default function memoryExtension(pi: ExtensionAPI) {
 
 			const filePath = getMemoryFilePath(ctx.cwd, scope);
 			await appendMemoryBullet(filePath, note, scope);
+			tell(`The user saved a note to ${scope} memory: ${note}`);
 			ctx.ui.notify(`Saved to ${scope} memory (${filePath}): ${note}`, "info");
 		},
 	});
@@ -601,6 +597,7 @@ export default function memoryExtension(pi: ExtensionAPI) {
 				const edited = await ctx.ui.editor(`Edit Project Memory (${projectPath})`, current);
 				if (edited !== undefined) {
 					await writeMemoryFile(projectPath, edited);
+					tell(`The user edited project memory. It now reads:\n${truncateMemoryForPrompt(edited.trim()) || "(empty)"}`);
 					ctx.ui.notify(`Updated project memory (${projectPath})`, "info");
 				}
 				return;
@@ -611,6 +608,7 @@ export default function memoryExtension(pi: ExtensionAPI) {
 				const edited = await ctx.ui.editor(`Edit Global Memory (${globalPath})`, current);
 				if (edited !== undefined) {
 					await writeMemoryFile(globalPath, edited);
+					tell(`The user edited global memory. It now reads:\n${truncateMemoryForPrompt(edited.trim()) || "(empty)"}`);
 					ctx.ui.notify(`Updated global memory (${globalPath})`, "info");
 				}
 				return;

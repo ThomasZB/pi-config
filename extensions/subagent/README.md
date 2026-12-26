@@ -113,7 +113,7 @@ Use a chain: first have scout find the read tool, then have planner suggest impr
 - Shows all tasks with live status (⏳ running, ✓ done, ✗ failed)
 - Updates as each task makes progress
 - Shows "2/3 done, 1 running" status
-- Returns each completed task's final output to the parent model, capped at 50 KB per task
+- Returns each completed task's final output to the parent model
 - Returns failure diagnostics from stderr/error messages when a child exits before producing output
 
 **Tool call formatting** (mimics built-in tools):
@@ -188,6 +188,7 @@ The session and footer include usage reported by children. The footer keeps the 
 ## Limitations
 
 - Output truncated to last 10 items in collapsed view (expand to see all)
-- Parallel model-visible output is capped at 50 KB per task; full results remain in tool details
+- The parent model gets up to 30,000 characters per subagent and 60,000 per call, also through `{previous}`. Longer text keeps its head and tail and names a temporary file with all of it
+- Subagents nest two layers below the main session. The second layer does its work itself (`MAX_DEPTH` in `index.ts`)
 - Agents discovered fresh on each invocation (allows editing mid-session)
 - Parallel mode limited to 8 tasks, 4 concurrent

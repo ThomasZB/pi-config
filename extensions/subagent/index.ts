@@ -13,6 +13,7 @@
  */
 
 import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -37,7 +38,11 @@ import { createScoutGuard, scoutProgress, type ScoutLimits } from "./scout-guard
 const MAX_PARALLEL_TASKS = 8;
 const MAX_CONCURRENCY = 4;
 const COLLAPSED_ITEM_COUNT = 10;
-const PER_TASK_OUTPUT_CAP = 50 * 1024;
+// Characters of its children's text one call returns at most, and one child's share of them.
+const MAX_RESULT_CHARS = 60_000;
+const MAX_CHILD_CHARS = 30_000;
+// Layers of subagents below the main session. A child at the limit does its work itself.
+const MAX_DEPTH = 2;
 const VALID_THINKING_LEVELS: readonly ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 const BUILTIN_TOOLS = new Set(["read", "bash", "powershell", "edit", "write", "grep", "find", "ls", "codemode"]);
 
@@ -439,9 +444,8 @@ function getFinalOutput(messages: Message[]): string {
 	for (let i = messages.length - 1; i >= 0; i--) {
 		const msg = messages[i];
 		if (msg.role === "assistant") {
-			for (const part of msg.content) {
-				if (part.type === "text") return part.text;
-			}
+			const text = msg.content.filter(part => part.type === "text").map(part => part.text).join("\n\n");
+			if (text) return text;
 		}
 	}
 	return "";
@@ -458,15 +462,21 @@ function getResultOutput(result: SingleResult): string {
 	return getFinalOutput(result.messages) || "(no output)";
 }
 
-function truncateParallelOutput(output: string): string {
-	const byteLength = Buffer.byteLength(output, "utf8");
-	if (byteLength <= PER_TASK_OUTPUT_CAP) return output;
-
-	let truncated = output.slice(0, PER_TASK_OUTPUT_CAP);
-	while (Buffer.byteLength(truncated, "utf8") > PER_TASK_OUTPUT_CAP) {
-		truncated = truncated.slice(0, -1);
+/** Text over `share` comes back as its head and tail, with the path of a file that holds it whole. */
+function capped(text: string, share: number): string {
+	if (text.length <= share) return text;
+	const cut = (text.length - share) + Math.floor((share * 2) / 3);
+	// Never between the halves of a surrogate pair.
+	const head = text.slice(0, Math.floor((share * 2) / 3)).replace(/[\ud800-\udbff]$/, "");
+	const tail = text.slice(cut).replace(/^[\udc00-\udfff]/, "");
+	const file = path.join(os.tmpdir(), `pi-subagent-${randomBytes(6).toString("hex")}.md`);
+	let where = `Full text: ${file}`;
+	try {
+		fs.writeFileSync(file, text, { flag: "wx", mode: 0o600 });
+	} catch (error) {
+		where = `Could not save the full text: ${error}`;
 	}
-	return `${truncated}\n\n[Output truncated: ${byteLength - Buffer.byteLength(truncated, "utf8")} bytes omitted. Full output preserved in tool details.]`;
+	return `${head}\n\n[${text.length - head.length - tail.length} of ${text.length} characters omitted. ${where}]\n\n${tail}`;
 }
 
 type DisplayItem = { type: "text"; text: string } | { type: "toolCall"; name: string; args: Record<string, any> };
@@ -665,7 +675,7 @@ async function runSingleAgent(
 			const proc = spawn(invocation.command, invocation.args, {
 				cwd: cwd ?? defaultCwd,
 				shell: false,
-				env: { ...process.env, PI_CONFIG_SUBAGENT: "1" },
+				env: { ...process.env, PI_CONFIG_SUBAGENT: String(depth() + 1) },
 				stdio: mailbox ? ["ignore", "pipe", "pipe", "ipc"] : ["ignore", "pipe", "pipe"],
 			});
 			if (mailbox) {
@@ -867,7 +877,14 @@ const SubagentParams = Type.Object({
 	cwd: Type.Optional(Type.String({ description: "Working directory for the agent process (single mode)" })),
 });
 
+/** How many subagents deep this process runs; 0 in the main session. */
+function depth(): number {
+	return Number(process.env.PI_CONFIG_SUBAGENT) || 0;
+}
+
 export default function (pi: ExtensionAPI) {
+	if (depth() >= MAX_DEPTH) return;
+
 	pi.registerTool({
 		name: "subagent",
 		label: "Subagent",
@@ -881,9 +898,8 @@ export default function (pi: ExtensionAPI) {
 		promptSnippet:
 			"Delegate discovery (scout), end-to-end work (worker), planning (planner) or code review (reviewer)",
 		promptGuidelines: [
-			"For cross-module investigations or tasks requiring more than 3 files, you must delegate exploration to `subagent` with `agent: \"scout\"` first, even if you know the file paths.",
-			"Keep bulk reads and large exploratory outputs in the scout's isolated context, including after compaction. Read only targeted ranges directly.",
-			"Scouting gathers context. For independent work that benefits from delegation, give a worker the outcome to own, not just files to inspect. Parallelize independent assignments with `tasks`; coordinate writes to shared files.",
+			"Delegating through `subagent` pays off when work has 2+ parts that can proceed independently (separate fixes, features or tests, or competing approaches to compare). Give each part to its own `worker`, several at once with `tasks`. State the outcome, the relevant findings and the files it may write; workers that would write the same files each need their own `cwd` (a copy or a git worktree). Do small parts yourself: a worker first has to build up its own context.",
+			"Send a `scout` through `subagent` when you do not know yet where to look: an unfamiliar area, call chains across modules, large logs. Read files you can already name and run single commands yourself.",
 		],
 		parameters: SubagentParams,
 
@@ -964,7 +980,7 @@ export default function (pi: ExtensionAPI) {
 
 				for (let i = 0; i < params.chain.length; i++) {
 					const step = params.chain[i];
-					const taskWithContext = step.task.replace(/\{previous\}/g, previousOutput);
+					const taskWithContext = step.task.replace(/\{previous\}/g, () => previousOutput); // A function: `$&` in the output stays text.
 
 					// Create update callback that includes all previous results
 					const chainUpdate: OnUpdateCallback | undefined = onUpdate
@@ -997,17 +1013,17 @@ export default function (pi: ExtensionAPI) {
 
 					const isError = isFailedResult(result);
 					if (isError) {
-						const errorMsg = getResultOutput(result);
+						const errorMsg = capped(getResultOutput(result), MAX_CHILD_CHARS);
 						return {
 							content: [{ type: "text", text: `Chain stopped at step ${i + 1} (${step.agent}): ${errorMsg}` }],
 							details: makeDetails("chain")(results),
 							isError: true,
 						};
 					}
-					previousOutput = getFinalOutput(result.messages);
+					previousOutput = capped(getFinalOutput(result.messages), MAX_CHILD_CHARS);
 				}
 				return {
-					content: [{ type: "text", text: getFinalOutput(results[results.length - 1].messages) || "(no output)" }],
+					content: [{ type: "text", text: previousOutput || "(no output)" }],
 					details: makeDetails("chain")(results),
 				};
 			}
@@ -1080,7 +1096,7 @@ export default function (pi: ExtensionAPI) {
 
 				const successCount = results.filter((r) => !isFailedResult(r)).length;
 				const summaries = results.map((r) => {
-					const output = truncateParallelOutput(getResultOutput(r));
+					const output = capped(getResultOutput(r), Math.min(MAX_CHILD_CHARS, Math.floor(MAX_RESULT_CHARS / results.length)));
 					const status = isFailedResult(r)
 						? `failed${r.stopReason && r.stopReason !== "end" ? ` (${r.stopReason})` : ""}`
 						: "completed";
@@ -1115,7 +1131,7 @@ export default function (pi: ExtensionAPI) {
 				);
 				const isError = isFailedResult(result);
 				if (isError) {
-					const errorMsg = getResultOutput(result);
+					const errorMsg = capped(getResultOutput(result), MAX_CHILD_CHARS);
 					return {
 						content: [{ type: "text", text: `Agent ${result.stopReason || "failed"}: ${errorMsg}` }],
 						details: makeDetails("single")([result]),
@@ -1123,7 +1139,7 @@ export default function (pi: ExtensionAPI) {
 					};
 				}
 				return {
-					content: [{ type: "text", text: getFinalOutput(result.messages) || "(no output)" }],
+					content: [{ type: "text", text: capped(getFinalOutput(result.messages), MAX_CHILD_CHARS) || "(no output)" }],
 					details: makeDetails("single")([result]),
 				};
 			}

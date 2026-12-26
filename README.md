@@ -181,7 +181,10 @@ tool schemas or system-prompt rules to the main conversation:
   context when the content is unchanged, replacing them with a single-line `#seq` reference without
   invalidating the prompt cache. If the file was modified externally, the full new content passes
   through and the older snapshot is marked superseded.
-- **Cache-aware window pruning.** On new user prompts (including `steer` and `followUp`),
+- **Cache-aware window pruning (off by default).** `/recall compact` runs it once and `/recall on`
+  keeps it on. Folding rewrites earlier messages, so everything after them loses the prompt cache
+  and, on models that bind reasoning to the text before it (GPT-6.2 and later, Claude 5.x), the
+  reasoning too. On new user prompts (including `steer` and `followUp`),
   `fastModel` inspects a compact summary of open large tool outputs to fold finished exploration
   logs while keeping active source files. Each candidate is gated by a position-aware suffix cache
   ROI check: outputs near the tail fold cheaply, while early outputs behind a large hot prefix wait
@@ -193,7 +196,8 @@ tool schemas or system-prompt rules to the main conversation:
 
 `extensions/memory.ts` keeps durable Markdown notes in `<cwd>/.pi/MEMORY.md` (project scope) and
 `~/.pi/agent/MEMORY.md` (global scope), injecting non-empty files into the system prompt up to 200
-lines or 25 KB per file. The agent reads and updates notes through the `memory` tool (with
+lines or 25 KB per file. The prompt keeps what the files held at the start of the session or its last
+compaction; notes you save later reach the model as messages. The agent reads and updates notes through the `memory` tool (with
 deduplication and size warnings); users can manage entries directly with `/remember [-g] <note>`
 and `/memory [edit|edit-global]`.
 
@@ -224,7 +228,7 @@ compaction, `/tree` branch summaries, `scout`, smart micro-compaction, and Auto 
 | `reviewer` | Code quality and security review | Session model | `read`, `grep`, `find`, `ls`, `bash` |
 | `worker` | Independent diagnosis, experiments, implementation and verification | Session model | Default tools |
 
-Use a scout to locate evidence and a worker to own an outcome. A worker defaults to the session model and thinking level, with a fresh conversation but shared files. Pass relevant evidence and constraints. Both `subagent` and `background` select by role, not by per-call model. Set `subagent.models.worker` in project or user settings to override the worker model.
+Use a scout to locate evidence and a worker to own an outcome. The model delegates when work splits into independent parts or when it does not know yet where to look, and does small parts itself. A worker can delegate once more; the layer below it cannot. A worker defaults to the session model and thinking level, with a fresh conversation but shared files. Pass relevant evidence and constraints. Both `subagent` and `background` select by role, not by per-call model. Set `subagent.models.worker` in project or user settings to override the worker model.
 
 Three workflow prompt templates in `prompts/` chain these agents: `/scout-and-plan <task>`,
 `/implement <task>` (`scout -> planner -> worker`), and `/implement-and-review <task>`
@@ -240,7 +244,7 @@ main conversation. See [`extensions/subagent/README.md`](extensions/subagent/REA
 
 ### Automatic research mode
 
-For substantial, open-ended investigations the main model can start research on its own, including partway through a task. No command or keyword is required. It uses `research` to keep a short working note on the objective, evidence and open questions. The latest note follows the session branch through compaction and resume, not into unrelated sessions or delegated agents. The model updates or closes it as work changes. This does not grant permissions, launch a timer or force another turn.
+For substantial, open-ended investigations the main model can start research on its own, including partway through a task. No command or keyword is required. It uses `research` to keep a short working note on the objective, evidence and open questions. The notes stay in the conversation where they were written. A compaction puts the latest one behind its summary. They follow the session branch through resume, not into unrelated sessions or delegated agents. The model updates or closes it as work changes. This does not grant permissions, launch a timer or force another turn.
 
 In the TUI and RPC, a background subagent can use `report` to flag important findings before completion. The parent can redirect it with `background({ action: "send", id: 1, message: "Check the failing sample first" })`. Messages are queued for a turn boundary, not a live interrupt or a delivery guarantee if the child is exiting. Only active jobs can exchange messages; resuming research does not resume processes. There is no need to poll.
 
@@ -253,9 +257,9 @@ In the TUI and RPC, Pi passes completed results to the model together after the 
 - The model can use `background({ action: "list" })` for running jobs and recent output, or `background({ action: "stop", id: 1 })` to cancel one without a follow-up.
 - By default, progress is visible in the footer and `action: "list"` without waking the model. For sparse Bash output, start with `monitor: true` or use `background({ action: "subscribe", id: 1 })`. Use `action: "unsubscribe"` with the same ID to silence progress without stopping the job. The TUI also accepts `/jobs subscribe 1` and `/jobs unsubscribe 1`.
 - Subscriptions send the latest output snapshot on change, not a lossless event stream. The first update waits one second; further updates are at least 30 seconds apart per job. Each batch can trigger a model request. Completion supersedes pending progress and is always delivered unless cancelled.
-- Completion messages include up to 8,000 characters of output and a temporary file path for larger results. Pi’s own full-output file is reused when available.
+- Completion messages include up to 8,000 characters of Bash output, or up to 30,000 from a subagent, and a temporary file path for larger results. Pi’s own full-output file is reused when available.
 
-Use `/jobs` to see active tasks, `/jobs stop 1` to cancel a task, or `/jobs stop all` to cancel all. Tasks belong to the current session. Aborting an active turn, switching branches in the session tree, reloading, or exiting cancels pending tasks.
+Use `/jobs` to see active tasks, `/jobs stop 1` to cancel a task, or `/jobs stop all` to cancel all. The model is told which tasks you cancelled. Tasks belong to the current session. Esc stops only the current turn: background tasks go on, and their results wait for your next message instead of waking the model. Moving in the session tree cancels the tasks that the new branch did not start. Reloading or exiting cancels all of them.
 
 ### Safety and utilities
 
@@ -272,8 +276,8 @@ extensions. Use a sandbox if you need filesystem isolation.
   `.git/`, `node_modules/`, `.env`, and `.env.*` (allowing `.env.example`, `.sample`, `.template`,
   `.dist`, and `.defaults`).
 - **Plan mode (`extensions/plan-mode/`, `/plan`, `Ctrl+Alt+P`, `--plan`).** Disables the built-in
-  `write` and `edit` tools and filters `bash` commands through an allowlist. Other active tools remain
-  available. Pi extracts numbered steps from the last `Plan:` section and tracks `[DONE:n]` markers.
+  `write` and `edit` tools, filters `bash` commands through an allowlist and runs no subagents but
+  `scout`, `planner` and `reviewer`. Other active tools remain available. Pi extracts numbered steps from the last `Plan:` section and tracks `[DONE:n]` markers.
   View progress with `/plan-todos`. See the [plan mode guide](extensions/plan-mode/README.md).
 
 Remaining bundled extensions:
@@ -282,7 +286,7 @@ Remaining bundled extensions:
 | :--- | :--- |
 | `web.ts` | Native `web_search` and `web_fetch` via DeepSeek Search/Fetch API (`DEEPSEEK_API_KEY`), with Tavily (`TAVILY_API_KEY`) fallback for search and direct HTTP fallback for fetch |
 | `handoff.ts` | `/handoff <goal>` distills verified facts, verification status, ruled-out approaches, and next steps into a draft prompt for a new session |
-| `git-checkpoint.ts` | Runs `git stash create` before each turn (keeping the last 50) so `/fork` can offer to restore working-tree state |
+| `git-checkpoint.ts` | Notes the state of tracked files before each turn (keeping the last 50) so `/fork` can offer to restore them. What a restore overwrites is saved in `git stash list` first. Untracked files stay as they are |
 | `interactive-shell.ts` | Intercepts interactive `!` shell commands (`!vim`, `!htop`, `!git rebase -i`, or `!i <cmd>` to force interactive mode) and suspends the TUI while they run |
 | `claude-rules.ts` | Scans `.claude/rules/**/*.md` and lists available rule files in the system prompt for on-demand reading |
 | `questionnaire.ts` | Interactive single-question list and multi-question tabbed `questionnaire` tool |
@@ -306,7 +310,7 @@ With `pi install` or an existing configuration, check these values in your own `
   disable automatic threshold compaction.
 - `subagent.scout` defaults to `{ "timeoutSeconds": 600, "idleTimeoutSeconds": 120, "maxTurns": 50 }`.
 - `web`: `{ "deepseekApiKeyEnv": "DEEPSEEK_API_KEY" }` (optional `tavilyApiKeyEnv` / `TAVILY_API_KEY`).
-- `microCompaction`: controls `smartSelection`, `deduplicateReads`, `cacheTtlMinutes`,
+- `microCompaction`: `enabled` (default `false`) turns on automatic folding. The other keys control `smartSelection`, `deduplicateReads`, `cacheTtlMinutes`,
   `keepRecentToolSteps`, `minToolResultChars`, and cache ROI parameters.
 
 Optional environment variables: `DEEPSEEK_API_KEY`, `TAVILY_API_KEY`, `INTERACTIVE_COMMANDS` /

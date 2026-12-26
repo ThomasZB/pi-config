@@ -6,7 +6,7 @@
  *
  * Features:
  * - /plan command or Ctrl+Alt+P to toggle
- * - Bash restricted to allowlisted read-only commands
+ * - Bash restricted to allowlisted read-only commands, subagents to scout, planner and reviewer
  * - Extracts numbered plan steps from "Plan:" sections
  * - [DONE:n] markers to complete steps during execution
  * - Progress tracking widget during execution
@@ -22,6 +22,8 @@ import { allStepsComplete, extractTodoItems, isSafeCommand, markCompletedSteps, 
 const PLAN_MODE_TOOLS = ["read", "bash", "grep", "find", "ls", "questionnaire"];
 const NORMAL_MODE_TOOLS = ["read", "bash", "edit", "write"];
 const PLAN_MODE_DISABLED_TOOLS = new Set<string>(["edit", "write"]);
+// Bundled subagents that have no edit or write tool themselves.
+const PLAN_MODE_AGENTS = new Set<unknown>(["scout", "planner", "reviewer"]);
 const PLAN_MANAGED_TOOLS = new Set<string>([...PLAN_MODE_TOOLS, ...NORMAL_MODE_TOOLS]);
 
 interface PlanModeState {
@@ -161,9 +163,16 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 		handler: async (ctx) => togglePlanMode(ctx),
 	});
 
-	// Block destructive bash commands in plan mode
+	// Block destructive bash commands and agents that write. `background` starts both through these same tools.
 	pi.on("tool_call", async (event) => {
-		if (!planModeEnabled || event.toolName !== "bash") return;
+		if (!planModeEnabled) return;
+		if (event.toolName === "subagent") {
+			const { agent, tasks, chain } = event.input as Record<"agent" | "tasks" | "chain", any>;
+			const other = [agent, ...[tasks, chain].flat().map((step) => step?.agent)].find((name) => name && !PLAN_MODE_AGENTS.has(name));
+			if (!other) return;
+			return { block: true, reason: `Plan mode: only ${[...PLAN_MODE_AGENTS].join(", ")} can run, not ${other}. Put its work in the plan.` };
+		}
+		if (event.toolName !== "bash") return;
 
 		const command = event.input.command as string;
 		if (!isSafeCommand(command)) {
@@ -209,7 +218,7 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 				message: {
 					customType: "plan-mode-context",
 					content: `[PLAN MODE ACTIVE]
-Explore without making changes. The edit and write tools are disabled, and Bash uses an allowlist.
+Explore without making changes. The edit and write tools are disabled, Bash uses an allowlist, and subagents are limited to ${[...PLAN_MODE_AGENTS].join(", ")}.
 When ready, put numbered steps under a "Plan:" heading.`,
 					display: false,
 				},

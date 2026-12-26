@@ -19,7 +19,9 @@
  *
  * 3. Smart Cache-Aware Workspace Window Management (`fastModel` + Position-Aware Cache ROI):
  *    - Deduplicates unchanged `read` outputs on the fly (`tool_result` hook, zero cache invalidation;
- *      compares exact file content so external user edits are always shown in full).
+ *      compares exact file content so external user edits are always shown in full). Always on.
+ *    - The rest runs on `/recall compact`, or by itself after `/recall on`: it rewrites earlier messages, which
+ *      also drops the reasoning after them on models that bind reasoning to its prefix.
  *    - Detects deterministically superseded `read` snapshots when a modified file is re-read later.
  *    - Evaluates workspace clutter on new user prompts (including mid-run `steer` / `followUp` messages)
  *      using `fastModel` over a compact window tab-bar view to close noisy/expired investigation outputs
@@ -36,7 +38,7 @@
  * - `/recall ttl <minutes>`           Set cache expiry idle threshold in minutes (default: 6)
  * - `/recall smart [on | off]`        Enable or disable `fastModel` smart window selection
  * - `/recall compact [all]`           Run smart micro-compaction now (`all` forces folding every candidate)
- * - `/recall on` / `/recall off`      Enable or disable automatic micro-compaction
+ * - `/recall on` / `/recall off`      Enable or disable automatic micro-compaction (default: off)
  */
 
 import * as fs from "node:fs";
@@ -96,7 +98,11 @@ interface RecentSessionSummary {
 }
 
 export interface MicroCompactionConfig {
-	/** Master switch (default: true) */
+	/**
+	 * Automatic micro-compaction (default: false). Folding an earlier output rewrites the prefix of everything
+	 * after it: the cache is lost and, on models that bind reasoning to its prefix, so is all later reasoning.
+	 * `/recall compact` works either way.
+	 */
 	enabled: boolean;
 	/**
 	 * Idle gap in minutes before Time-Based Micro-Compaction triggers (default: 6 minutes).
@@ -157,7 +163,7 @@ interface PersistedMicroCompactData {
 }
 
 const DEFAULT_MC_CONFIG: MicroCompactionConfig = {
-	enabled: true,
+	enabled: false,
 	cacheTtlMinutes: 6,
 	keepRecentToolSteps: 6,
 	minToolResultChars: 3000,
@@ -182,10 +188,13 @@ const SMART_JUDGE_TIMEOUT_MS = 10000;
 const ESTIMATED_IMAGE_TOKENS = 2000;
 
 /**
- * Memoized system prompt appendix keyed by `${sessionId}:${latestCompactionId ?? "none"}`.
- * Guarantees `systemPrompt` is 100% byte-for-byte identical across turns so prefix cache never invalidates.
+ * Memoized system prompt sections keyed by `${sessionId}:${latestCompactionId ?? "none"}`.
+ * Guarantees they are 100% byte-for-byte identical across turns so prefix cache never invalidates.
  */
-const promptAppendixCache = new Map<string, string>();
+const promptSectionsCache = new Map<
+	string,
+	{ compacted_history_recall?: string; project_session_continuity?: string }
+>();
 
 /**
  * Pinned micro-compaction edits for the active session, keyed by `toolCallId`.
@@ -2311,7 +2320,7 @@ export default function sessionRecallExtension(pi: ExtensionAPI): void {
 	pi.on("tool_result", async (event, ctx) => {
 		if (event.toolName !== "read" || event.isError || event.parentToolCallId) return;
 		const mcConfig = resolveMicroCompactionConfig(ctx.cwd);
-		if (!mcConfig.enabled || !mcConfig.deduplicateReads) return;
+		if (!mcConfig.deduplicateReads) return;
 
 		if (Array.isArray(event.content) && event.content.some((c: any) => c?.type === "image")) {
 			return;
@@ -2435,16 +2444,16 @@ export default function sessionRecallExtension(pi: ExtensionAPI): void {
 	});
 
 	// 3. Prompt-Cache Safe `before_agent_start` (0ms synchronous memory lookup, no network wait!):
-	//    Injects memoized `<compacted_history_recall>` and `<project_session_continuity>` into systemPrompt
+	//    Adds memoized `compacted_history_recall` and `project_session_continuity` sections. Sections, not a returned
+	//    `systemPrompt`: that replaces the whole prompt, so any later change re-sends it and drops earlier reasoning.
 	pi.on("before_agent_start", async (event, ctx) => {
-
-		// Step B: Memoized System Prompt appendix (100% static per sessionId + compactionId)
+		// 100% static per sessionId + compactionId
 		const currentInfo = getCurrentSessionBranchInfo(ctx);
 		const cacheKey = `${currentInfo.sessionId}:${currentInfo.latestCompactionId ?? "none"}`;
 
-		let appendix = promptAppendixCache.get(cacheKey);
-		if (appendix === undefined) {
-			const extraSections: string[] = [];
+		let sections = promptSectionsCache.get(cacheKey);
+		if (sections === undefined) {
+			sections = {};
 
 			if (currentInfo.compactedEntries.length > 0) {
 				const userTurns = currentInfo.compactedEntries.filter((e) => e.role === "user");
@@ -2452,18 +2461,10 @@ export default function sessionRecallExtension(pi: ExtensionAPI): void {
 					return `  - #${u.seq} (id:${u.id}, ${u.lineCount}L/${u.charCount}c): ${u.preview}`;
 				});
 
-				extraSections.push(
-					[
-						"<compacted_history_recall>",
-						`Original entries #1..#${currentInfo.compactedEntries[currentInfo.compactedEntries.length - 1]!.seq} are available via \`session_recall\`.`,
-						userTurns.length > 0
-							? `Compacted user turns index:\n${turnLines.join("\n")}`
-							: "",
-						"</compacted_history_recall>",
-					]
-						.filter(Boolean)
-						.join("\n"),
-				);
+				sections.compacted_history_recall = [
+					`Original entries #1..#${currentInfo.compactedEntries[currentInfo.compactedEntries.length - 1]!.seq} are available via \`session_recall\`.`,
+					...(userTurns.length > 0 ? [`Compacted user turns index:\n${turnLines.join("\n")}`] : []),
+				].join("\n");
 			}
 
 			const recentSessions = listRecentProjectSessions(ctx, 3, true);
@@ -2473,26 +2474,20 @@ export default function sessionRecallExtension(pi: ExtensionAPI): void {
 					return `  - Session ${s.id}${tag} (${formatStaticTime(s.modified)}, ${s.messageCount} msgs) | First: ${s.firstUserPreview} | Last: ${s.lastUserPreview}`;
 				});
 
-				extraSections.push(
-					[
-						"<project_session_continuity>",
-						`Recent sessions in this project directory (${ctx.cwd}):`,
-						sessionLines.join("\n"),
-						'Use session_id: "previous" for the most recent session or scope: "project" to search across sessions.',
-						"</project_session_continuity>",
-					].join("\n"),
-				);
+				sections.project_session_continuity = [
+					`Recent sessions in this project directory (${ctx.cwd}):`,
+					sessionLines.join("\n"),
+					'Use session_id: "previous" for the most recent session or scope: "project" to search across sessions.',
+				].join("\n");
 			}
 
-			appendix = extraSections.join("\n\n");
-			promptAppendixCache.set(cacheKey, appendix);
+			promptSectionsCache.set(cacheKey, sections);
 		}
 
-		if (!appendix) return;
-
-		return {
-			systemPrompt: `${event.systemPrompt}\n\n${appendix}`,
-		};
+		for (const name of ["compacted_history_recall", "project_session_continuity"] as const) {
+			if (sections[name]) event.systemPromptOptions.sections[name] = sections[name];
+			else delete event.systemPromptOptions.sections[name];
+		}
 	});
 
 	const syncLatestUserEntryId = (ctx: ExtensionContext) => {
@@ -2508,14 +2503,14 @@ export default function sessionRecallExtension(pi: ExtensionAPI): void {
 	};
 
 	pi.on("session_tree", async (_event, ctx) => {
-		promptAppendixCache.clear();
+		promptSectionsCache.clear();
 		pinnedEditsByCallId.clear();
 		judgedKeptCallIds.clear();
 		hydratedSessionKey = "";
 		syncLatestUserEntryId(ctx);
 	});
 	pi.on("session_start", async (_event, ctx) => {
-		promptAppendixCache.clear();
+		promptSectionsCache.clear();
 		pinnedEditsByCallId.clear();
 		judgedKeptCallIds.clear();
 		hydratedSessionKey = "";
@@ -2537,7 +2532,7 @@ export default function sessionRecallExtension(pi: ExtensionAPI): void {
 				{ value: "compact", label: "compact — 立即用 fastModel 智能整理无关旧窗口" },
 				{ value: "compact all", label: "compact all — 强制折叠全部候选旧工具窗口" },
 				{ value: "on", label: "on — 开启自动缓存感知微压缩" },
-				{ value: "off", label: "off — 关闭自动缓存感知微压缩" },
+				{ value: "off", label: "off — 关闭自动缓存感知微压缩 (默认)" },
 			];
 			const trimmed = prefix.trim().toLowerCase();
 			return items.filter((i) => i.value.startsWith(trimmed));

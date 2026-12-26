@@ -29,9 +29,8 @@ interface OutputSnapshot {
 }
 
 // Pi streams cumulative snapshots, not deltas. Reuse its spill file once available.
-function output(result: { content: { type: string; text?: string }[]; details?: unknown }, final = false): OutputSnapshot {
+function output(result: { content: { type: string; text?: string }[]; details?: unknown }, limit = 1200, final = false): OutputSnapshot {
 	const text = result.content.filter(c => c.type === "text").map(c => c.text).join("\n");
-	const limit = final ? 8000 : 1200;
 	const preview = text.length > limit ? `…${text.slice(-limit)}` : text;
 	const existing = (result.details as { fullOutputPath?: string } | undefined)?.fullOutputPath;
 	if (existing) return { text: preview, fullOutputPath: existing };
@@ -52,8 +51,11 @@ function outputText(snapshot: OutputSnapshot): string {
 
 /** Let Pi run its own tools, including their permission hooks, and deliver the result later. */
 export default function background(pi: ExtensionAPI) {
+	if (process.env.PI_CONFIG_SUBAGENT) return; // A subagent exits when it answers: nothing can finish behind it.
+
 	const jobs = new Map<number, Job>();
 	const completed: CustomMessageEntryDraft[] = [];
+	const calls = new Map<number, string>(); // The tool call that started each job.
 	pi.events?.on("pi-config:subagent-channel", data => {
 		const request = data as ChannelRequest;
 		for (const job of jobs.values()) {
@@ -61,6 +63,8 @@ export default function background(pi: ExtensionAPI) {
 		}
 	});
 	let wakeTimer: NodeJS.Timeout | undefined;
+	// After Esc, results still arrive but only the user starts the next run.
+	let held = false;
 	let sequence = 0;
 	let statusTimer: NodeJS.Timeout | undefined;
 
@@ -76,8 +80,8 @@ export default function background(pi: ExtensionAPI) {
 			fullOutputPath?: string;
 		};
 		const status = details.status ?? "finished";
-		const color = status === "failed" ? "error" : status === "running" ? "warning" : "success";
-		const icon = status === "failed" ? "✗" : status === "running" ? "◉" : "✓";
+		const color = status === "failed" ? "error" : status === "running" ? "warning" : status === "stopped" ? "muted" : "success";
+		const icon = status === "failed" ? "✗" : status === "running" ? "◉" : status === "stopped" ? "■" : "✓";
 		const elapsed = details.durationMs === undefined ? "" : ` · ${(details.durationMs / 1000).toFixed(1)}s`;
 		const body = (details.preview ?? String(message.content ?? "")).replace(
 			/^Background #\d+ \([^)]+\) (?:finished\. Tool output follows:|failed(?:\. Tool output follows:)?|still running\. Recent tool output:)\n?/, "",
@@ -149,14 +153,13 @@ export default function background(pi: ExtensionAPI) {
 		for (const [key, job] of jobs) {
 			if (id !== undefined && key !== id) continue;
 			jobs.delete(key);
-			for (let i = completed.length - 1; i >= 0; i--) {
-				if ((completed[i].details as { id: number }).id === key) completed.splice(i, 1);
-			}
 			clearTimeout(job.timer);
 			job.controller.abort();
 		}
+		for (let i = completed.length - 1; i >= 0; i--) {
+			if (id === undefined || (completed[i].details as { id: number }).id === id) completed.splice(i, 1);
+		}
 		if (id === undefined) {
-			completed.length = 0;
 			clearTimeout(wakeTimer);
 			wakeTimer = undefined;
 		}
@@ -168,7 +171,7 @@ export default function background(pi: ExtensionAPI) {
 	function drain(): CustomMessageEntryDraft[] {
 		const batch = completed.splice(0);
 		for (const [id, job] of jobs) {
-			if (!job.ready) continue;
+			if (!job.ready || held) continue;
 			job.ready = false;
 			job.lastSent = Date.now();
 			batch.push({
@@ -181,13 +184,13 @@ export default function background(pi: ExtensionAPI) {
 	}
 
 	function wakeIfIdle(ctx: ExtensionContext) {
-		if (wakeTimer || !ctx.isIdle() || (!completed.length && !Array.from(jobs.values()).some(job => job.ready))) return;
+		if (wakeTimer || !ctx.isIdle() || (!completed.length && (held || !Array.from(jobs.values()).some(job => job.ready)))) return;
 		wakeTimer = setTimeout(() => {
 			wakeTimer = undefined;
 			if (!ctx.isIdle()) return;
 			// Persist each result, but let only the last one start a run.
 			const batch = drain();
-			batch.forEach((message, i) => pi.sendMessage(message, { triggerTurn: i === batch.length - 1 }));
+			batch.forEach((message, i) => pi.sendMessage(message, { triggerTurn: !held && i === batch.length - 1 }));
 		}, 200);
 	}
 
@@ -199,10 +202,15 @@ export default function background(pi: ExtensionAPI) {
 		return { entries: [...event.entries, ...batch], continue: true };
 	});
 	pi.on("session_shutdown", (_, ctx) => cancel(ctx));
-	pi.on("session_tree", (_, ctx) => cancel(ctx));
+	pi.on("session_tree", (_, ctx) => {
+		// Keep the jobs this branch started: it is still told that their results will arrive.
+		const known = new Set(ctx.sessionManager.getBranch().map(e => e.type === "message" && e.message.role === "toolResult" && e.message.toolCallId));
+		for (const [id, call] of calls) if (!known.has(call)) cancel(ctx, id);
+	});
+	pi.on("agent_start", () => { held = false; });
 	pi.on("agent_settled", (event, ctx) => {
-		if (event.aborted) cancel(ctx);
-		else wakeIfIdle(ctx);
+		held = event.aborted;
+		wakeIfIdle(ctx);
 	});
 	function subscribe(id: number, enabled: boolean) {
 		const job = jobs.get(id);
@@ -225,7 +233,15 @@ export default function background(pi: ExtensionAPI) {
 				return;
 			}
 			const stop = /^stop (all|\d+)$/.exec(args.trim());
-			if (stop) cancel(ctx, stop[1] === "all" ? undefined : Number(stop[1]));
+			if (stop) {
+				const stopped = Array.from(jobs).filter(([id]) => stop[1] === "all" || id === Number(stop[1]));
+				cancel(ctx, stop[1] === "all" ? undefined : Number(stop[1]));
+				// The model still has "Started #n. Results arrive automatically." in front of it.
+				for (const [id, job] of stopped) pi.sendMessage({
+					customType: "background-result", display: true, content: `Background #${id} (${job.kind}) was stopped by the user. No result will arrive.`,
+					details: { id, name: job.kind, status: "stopped", durationMs: Date.now() - job.started },
+				}, { triggerTurn: false });
+			}
 			const list = Array.from(jobs, ([id, job]) => `#${id} ${job.label} · ${job.activity}${job.monitor ? " · 已订阅" : ""}`);
 			ctx.ui.notify(list.join("\n") || "没有后台任务", "info");
 		},
@@ -247,7 +263,7 @@ export default function background(pi: ExtensionAPI) {
 			task: Type.Optional(Type.String({ description: "Outcome, relevant context and boundaries. The agent shares files, not your conversation." })),
 		}),
 		reachesTools: input => input.action ? [] : [typeof input.command === "string" ? "bash" : "subagent"],
-		async execute(_id, { command, timeout, agent, task, action, id: target, monitor, message }, signal, _update, ctx) {
+		async execute(callId, { command, timeout, agent, task, action, id: target, monitor, message }, signal, _update, ctx) {
 			const reply = (text: string, isError = false) => ({ content: [{ type: "text" as const, text }], details: {}, isError });
 			if (message !== undefined && action !== "send") return reply("Use message with action=send only.", true);
 			if (action) {
@@ -286,6 +302,7 @@ export default function background(pi: ExtensionAPI) {
 			}
 			signal?.throwIfAborted();
 			const id = ++sequence;
+			calls.set(id, callId);
 			const controller = new AbortController();
 			const label = (command?.trim() || `${agent}: ${task}`).replace(/\s+/g, " ").slice(0, 100);
 			const job: Job = { label, kind: name, controller, started: Date.now(), preview: "", monitor: !!monitor, activity: shell ? "命令运行中" : "启动中" };
@@ -328,7 +345,8 @@ export default function background(pi: ExtensionAPI) {
 				},
 			}).then(({ result, isError }) => {
 				if (!jobs.has(id)) return { text: "", status: "failed" as const, fullOutputPath: undefined };
-				const snapshot = output(result, true);
+				// A subagent bounds its own answer (head, tail and a file); a second cut would only lose the conclusion.
+				const snapshot = output(result, shell ? 8000 : Infinity, true);
 				return {
 					text: `${isError ? "failed" : "finished"}. Tool output follows:\n${outputText(snapshot)}`,
 					status: isError ? "failed" as const : "finished" as const,

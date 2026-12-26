@@ -6,6 +6,7 @@ Explore code and review a plan before deciding whether to execute it.
 
 - Disables the built-in `edit` and `write` tools while preserving other active tools.
 - Filters Bash commands through an allowlist.
+- Runs only the `scout`, `planner` and `reviewer` subagents, also through `background`.
 - Extracts numbered steps from the last `Plan:` section and keeps the full text for execution.
 - Tracks progress with `[DONE:n]` markers and a status widget.
 - Restores saved plan state when you resume the session.

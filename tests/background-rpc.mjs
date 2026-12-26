@@ -105,10 +105,10 @@ async function runFixture(t, monitored) {
 		if (requests.length === 2) {
 			const initial = JSON.stringify(requests[0]);
 			assert.match(initial, /Start research automatically/);
-			assert.match(initial, /scout.*end-to-end work.*worker/);
+			assert.match(initial, /own `worker`.*`scout`/);
 			assert.doesNotMatch(initial, /Use parallel scouts/);
 			assert.match(last, /Started #1.*Started #2/);
-			assert.match(last, /Current research notes.*find fixture regression/);
+			assert.match(last, /Lead the investigation/);
 			writeFileSync(join(root,'release'), '');
 		} else if (requests.length === 4) {
 			assert.match(JSON.stringify(requests[2]), /finished.*shell-one/);
@@ -124,7 +124,8 @@ async function runFixture(t, monitored) {
 			assert.ok(childRequests[0].tools.some(t => t.function.name === 'report'));
 			assert.match(JSON.stringify(childRequests.at(-1).messages), /check-alternate/);
 			assert.match(JSON.stringify(requests[6]), /worker-result/);
-			assert.doesNotMatch(last, /Current research notes/);
+			assert.equal((last.match(/Lead the investigation/g) ?? []).length, 1);
+			for (const [i, messages] of requests.entries()) if (i) assert.deepEqual(messages.slice(0, requests[i - 1].length), requests[i - 1], "earlier messages must not change");
 			assert.match(last, /Started #4.*Started #5/);
 			assert.match(last, /failed.*fixture-denied/);
 			assert.match(last, /finished.*busy-result/);
