@@ -236,6 +236,12 @@ Subagent token usage and cost roll up
 into the session and footer, while the footer's turn count and latest cache hit rate reflect only the
 main conversation. See [`extensions/subagent/README.md`](extensions/subagent/README.md) for details.
 
+### Automatic research mode
+
+For substantial, open-ended investigations the main model can start research on its own, including partway through a task. No command or keyword is required. It uses `research` to keep a short working note on the objective, evidence and open questions. The latest note follows the session branch through compaction and resume, not into unrelated sessions or delegated agents. The model updates or closes it as work changes. This does not grant permissions, launch a timer or force another turn.
+
+In the TUI and RPC, a background subagent can use `report` to flag important findings before completion. The parent can redirect it with `background({ action: "send", id: 1, message: "Check the failing sample first" })`. Messages are queued for a turn boundary, not a live interrupt or a delivery guarantee if the child is exiting. Only active jobs can exchange messages; resuming research does not resume processes. There is no need to poll.
+
 ### Background tasks
 
 Try asking “Run the slow tests while you investigate the recent changes. Follow up on any failures.” The model can choose `background` for a Bash command or one user-level subagent. It uses the existing tool and its permission hooks. The corresponding tool must be enabled.
@@ -280,6 +286,7 @@ Remaining bundled extensions:
 | `questionnaire.ts` | Interactive single-question list and multi-question tabbed `questionnaire` tool |
 | `todo.ts` | Branch-aware `todo` tool stored in session entries, plus `/todos` viewer |
 | `smart-copy.ts` | [Copy code from a reply](#copy-code-from-a-reply) |
+| `research.ts` | [Automatic research mode](#automatic-research-mode) and branch-local focus |
 | `background.ts` | [Background tasks](#background-tasks) with automatic result delivery |
 | `notify.ts` | Terminal notification on completion via OSC 777, OSC 99, or Windows toast |
 | `titlebar-spinner.ts` | Braille spinner in the terminal title bar while the agent is running |

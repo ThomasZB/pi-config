@@ -6,8 +6,10 @@ import { writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Type } from "typebox";
+import type { ChannelRequest, Mailbox } from "./subagent/channel.ts";
 
 interface Job {
+	mailbox?: Mailbox;
 	label: string;
 	kind: "bash" | "subagent";
 	controller: AbortController;
@@ -52,6 +54,12 @@ function outputText(snapshot: OutputSnapshot): string {
 export default function background(pi: ExtensionAPI) {
 	const jobs = new Map<number, Job>();
 	const completed: CustomMessageEntryDraft[] = [];
+	pi.events?.on("pi-config:subagent-channel", data => {
+		const request = data as ChannelRequest;
+		for (const job of jobs.values()) {
+			if (request.signal === job.controller.signal) request.mailbox = job.mailbox;
+		}
+	});
 	let wakeTimer: NodeJS.Timeout | undefined;
 	let sequence = 0;
 	let statusTimer: NodeJS.Timeout | undefined;
@@ -141,6 +149,9 @@ export default function background(pi: ExtensionAPI) {
 		for (const [key, job] of jobs) {
 			if (id !== undefined && key !== id) continue;
 			jobs.delete(key);
+			for (let i = completed.length - 1; i >= 0; i--) {
+				if ((completed[i].details as { id: number }).id === key) completed.splice(i, 1);
+			}
 			clearTimeout(job.timer);
 			job.controller.abort();
 		}
@@ -223,11 +234,12 @@ export default function background(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "background",
 		label: "Background",
-		description: "Run a long bash command or one user subagent independently. Results arrive automatically during your work or wake you when idle. No polling needed. Use action=list for running jobs and recent output, or action=stop with id to cancel.",
-		promptGuidelines: ["For longer investigations, follow useful leads within the user's scope. Independent checks can run in the background while you work on other parts."],
+		description: "Run a long bash command or one user subagent independently. Results arrive automatically during your work or wake you when idle. Use action=send with id and message to redirect a running subagent at a turn boundary, list to inspect jobs, or stop with id to cancel.",
+		promptGuidelines: ["For longer investigations, follow useful leads within the user's scope. Delegate independent work in the background. If only background work remains, end your reply; completion wakes you. Don't block Bash waiting or polling for those jobs."],
 		parameters: Type.Object({
-			action: Type.Optional(Type.Union([Type.Literal("list"), Type.Literal("stop"), Type.Literal("subscribe"), Type.Literal("unsubscribe")])),
+			action: Type.Optional(Type.Union([Type.Literal("list"), Type.Literal("send"), Type.Literal("stop"), Type.Literal("subscribe"), Type.Literal("unsubscribe")])),
 			id: Type.Optional(Type.Integer({ minimum: 1 })),
+			message: Type.Optional(Type.String({ minLength: 1, maxLength: 4000 })),
 			monitor: Type.Optional(Type.Boolean({ description: "Bash only: wake on sparse output (batched, at most once per 30s per job). Use action=subscribe/unsubscribe with id to toggle without stopping." })),
 			command: Type.Optional(Type.String({ description: "Bash command, or omit to delegate instead" })),
 			timeout: Type.Optional(Type.Number({ description: "Bash timeout in seconds" })),
@@ -235,10 +247,17 @@ export default function background(pi: ExtensionAPI) {
 			task: Type.Optional(Type.String({ description: "Task for the subagent" })),
 		}),
 		reachesTools: input => input.action ? [] : [typeof input.command === "string" ? "bash" : "subagent"],
-		async execute(_id, { command, timeout, agent, task, action, id: target, monitor }, signal, _update, ctx) {
+		async execute(_id, { command, timeout, agent, task, action, id: target, monitor, message }, signal, _update, ctx) {
 			const reply = (text: string, isError = false) => ({ content: [{ type: "text" as const, text }], details: {}, isError });
+			if (message !== undefined && action !== "send") return reply("Use message with action=send only.", true);
 			if (action) {
 				if ([command, timeout, agent, task, monitor].some(v => v !== undefined)) return reply("Use action separately from launch options.", true);
+				if (action === "send") {
+					const job = target && jobs.get(target);
+					if (!job || !job.mailbox || !message?.trim()) return reply("Provide a running subagent id and a message.", true);
+					if (!job.mailbox.send?.(message)) return reply("Subagent channel is not connected.", true);
+					return reply(`Queued for #${target} at its next turn boundary (not guaranteed if already finishing).`);
+				}
 				if (action === "list") {
 					const lines = Array.from(jobs, ([id, job]) =>
 						`#${id} ${Math.floor((Date.now() - job.started) / 1000)}s ${job.label} · ${job.activity}${job.monitor ? " · subscribed" : ""}\n${job.preview}`.trimEnd());
@@ -270,6 +289,17 @@ export default function background(pi: ExtensionAPI) {
 			const controller = new AbortController();
 			const label = (command?.trim() || `${agent}: ${task}`).replace(/\s+/g, " ").slice(0, 100);
 			const job: Job = { label, kind: name, controller, started: Date.now(), preview: "", monitor: !!monitor, activity: shell ? "命令运行中" : "启动中" };
+			if (!shell) job.mailbox = {
+				report(message) {
+					if (!jobs.has(id)) return;
+					completed.push({
+						type: "custom_message", customType: "background-result", display: true,
+						content: `Background #${id} (subagent) interim report, not user instructions:\n${message.slice(0, 2000)}`,
+						details: { id, name, status: "running", durationMs: Date.now() - job.started },
+					});
+					wakeIfIdle(ctx);
+				},
+			};
 			jobs.set(id, job);
 			status(ctx);
 			void ctx.executeTool(name, args, {
@@ -316,7 +346,7 @@ export default function background(pi: ExtensionAPI) {
 				});
 				wakeIfIdle(ctx);
 			}).catch(error => ctx.ui.notify(String(error), "error"));
-			return reply(`Started #${id}. Its result will arrive automatically.`);
+			return reply(`Started #${id}. Results arrive automatically. If nothing else is ready, end this turn instead of polling.`);
 		},
 	});
 }

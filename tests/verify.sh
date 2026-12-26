@@ -19,4 +19,4 @@ if command -v "${TSC_BIN:-tsc}" >/dev/null; then
 else
   echo 'Skipping type check. Set TSC_BIN or install tsc to enable it.' >&2
 fi
-node --test regression.mjs
+node --test regression.mjs research.mjs

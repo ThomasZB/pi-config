@@ -144,6 +144,12 @@ pi install git+https://github.com/ThomasZB/pi-config.git
 
 子代理上报的 token 用量和费用会计入主会话与状态栏，状态栏的对话轮数和最近一次缓存命中率则只统计主会话。更多细节见 [`extensions/subagent/README.md`](../extensions/subagent/README.md)。
 
+### 自动研究模式
+
+遇到需要持续探索的大型问题，主模型可在接到任务时或执行途中自行进入研究模式，不用输入命令，也不匹配关键词。状态栏会显示「研究中」。模型用 `research` 更新目标、证据和未解问题，结束或换任务时关闭。最新焦点随会话分支保存，压缩或恢复会话后仍然可用，不传给其他会话和子代理。研究模式不增加权限，不定时唤醒，也不强制续跑。
+
+在 TUI 和 RPC 中，后台子代理可以用 `report` 提前回报关键发现。主模型可用 `background({ action: "send", id: 1, message: "先检查失败样本" })` 调整方向。消息在回合边界交付，不打断正在执行的工具；子代理若已收尾，不保证能收到。通信只对运行中的任务有效，恢复研究焦点不会重启旧进程，无需轮询。
+
 ### 后台任务与自动唤醒
 
 可以直接说「跑一下耗时的测试，同时检查最近的改动。如果发现失败，继续排查原因。」模型可以自行选择用 `background` 执行一条 Bash 命令或委派一个用户级子代理。对应工具需要已启用，调用时沿用该工具的权限检查。
@@ -176,6 +182,7 @@ pi install git+https://github.com/ThomasZB/pi-config.git
 | `questionnaire.ts` | 提供单题列表与多题标签页交互问答工具 `questionnaire` |
 | `todo.ts` | 状态保存在会话分支中的 `todo` 工具与 `/todos` 查看命令 |
 | `smart-copy.ts` | [从回复中复制代码](#从回复中复制代码) |
+| `research.ts` | [自动研究模式](#自动研究模式)与分支焦点恢复 |
 | `background.ts` | [后台任务与自动唤醒](#后台任务与自动唤醒) |
 | `notify.ts` | 任务完成时发送终端通知（OSC 777、OSC 99 或 Windows toast） |
 | `titlebar-spinner.ts` | 代理运行期间在终端标题栏显示旋转进度指示 |

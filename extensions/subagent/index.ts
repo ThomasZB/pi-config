@@ -31,6 +31,7 @@ import {
 import { Container, Markdown, Spacer, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { type AgentConfig, type AgentScope, discoverAgents } from "./agents.ts";
+import type { ChannelRequest, Mailbox } from "./channel.ts";
 import { createScoutGuard, scoutProgress, type ScoutLimits } from "./scout-guard.ts";
 
 const MAX_PARALLEL_TASKS = 8;
@@ -551,6 +552,7 @@ async function runSingleAgent(
 	signal: AbortSignal | undefined,
 	onUpdate: OnUpdateCallback | undefined,
 	makeDetails: (results: SingleResult[]) => SubagentDetails,
+	mailbox?: Mailbox,
 ): Promise<SingleResult> {
 	signal?.throwIfAborted();
 	const agent = agents.find((a) => a.name === agentName);
@@ -587,7 +589,7 @@ async function runSingleAgent(
 		args.push("--thinking", thinkingLevel);
 	}
 	if (agent.tools && agent.tools.length > 0) {
-		args.push("--tools", agent.tools.join(","));
+		args.push("--tools", (mailbox ? [...agent.tools, "report"] : agent.tools).join(","));
 		if (agent.tools.every((t) => BUILTIN_TOOLS.has(t))) {
 			args.push("--no-extensions", "--no-mcp");
 		}
@@ -652,6 +654,7 @@ async function runSingleAgent(
 			args.push("-e", fileURLToPath(new URL("./scout-guard.ts", import.meta.url)),
 				"--scout-wrap-at", String(wrapAt), "--scout-turns", String(guard.maxTurns));
 		}
+		if (mailbox) args.push("-e", fileURLToPath(new URL("./channel.ts", import.meta.url)));
 		args.push(`Task: ${task}`);
 		signal?.throwIfAborted();
 		let limitReason: string | undefined;
@@ -662,8 +665,21 @@ async function runSingleAgent(
 			const proc = spawn(invocation.command, invocation.args, {
 				cwd: cwd ?? defaultCwd,
 				shell: false,
-				stdio: ["ignore", "pipe", "pipe"],
+				env: { ...process.env, PI_CONFIG_SUBAGENT: "1" },
+				stdio: mailbox ? ["ignore", "pipe", "pipe", "ipc"] : ["ignore", "pipe", "pipe"],
 			});
+			if (mailbox) {
+				proc.on("message", message => {
+					if (typeof message === "string") mailbox.report(message);
+				});
+				mailbox.send = message => {
+					if (!proc.connected) return false;
+					proc.send(message, error => {
+						if (error) mailbox.report(`Could not deliver parent update: ${error.message}`);
+					});
+					return true;
+				};
+			}
 			currentResult.startedAt = Date.now();
 			emitUpdate();
 			let buffer = "";
@@ -674,8 +690,8 @@ async function runSingleAgent(
 				killTimer = setTimeout(() => {
 					// proc.killed only indicates signal delivery, even for an ignored SIGTERM.
 					if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGKILL");
-					proc.stdout.destroy();
-					proc.stderr.destroy();
+					proc.stdout!.destroy();
+					proc.stderr!.destroy();
 				}, 5000);
 			};
 			const stopAtLimit = (reason: string) => {
@@ -772,13 +788,13 @@ async function runSingleAgent(
 				}
 			};
 
-			proc.stdout.setEncoding("utf8").on("data", (data: string) => {
+			proc.stdout!.setEncoding("utf8").on("data", (data: string) => {
 				const lines = data.split("\n");
 				lines[0] = buffer + lines[0];
 				buffer = lines.pop() || "";
 				for (const line of lines) processLine(line);
 			});
-			proc.stderr.setEncoding("utf8").on("data", (data: string) => {
+			proc.stderr!.setEncoding("utf8").on("data", (data: string) => {
 				currentResult.stderr += data;
 			});
 			proc.on("error", (error) => {
@@ -1081,6 +1097,8 @@ export default function (pi: ExtensionAPI) {
 			}
 
 			if (params.agent && params.task) {
+				const channel: ChannelRequest | undefined = signal && { signal };
+				if (channel) pi.events?.emit("pi-config:subagent-channel", channel);
 				const result = await runSingleAgent(
 					ctx.cwd,
 					dispatchDefaults,
@@ -1092,6 +1110,7 @@ export default function (pi: ExtensionAPI) {
 					signal,
 					onUpdate,
 					makeDetails("single"),
+					channel?.mailbox,
 				);
 				const isError = isFailedResult(result);
 				if (isError) {

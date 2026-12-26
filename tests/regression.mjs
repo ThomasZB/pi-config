@@ -635,6 +635,41 @@ test("cancelled background work cannot wake a later conversation", async () => {
 	}
 });
 
+test("background mail is scoped to the running child; stop discards queued and late reports", async () => {
+	let connect;
+	const { tool, hooks } = register(background, { events: { on: (_, callback) => { connect = callback; } } });
+	const boxes = [], sent = [];
+	const ctx = { mode: "rpc", isIdle: () => false, tools: [{ name: "subagent" }, { name: "bash" }],
+		executeTool(name, { task }, { signal }) {
+			const request = { signal };
+			connect(request);
+			if (name === "bash") assert.equal(request.mailbox, undefined);
+			else {
+				boxes.push(request.mailbox);
+				request.mailbox.send = message => sent.push([task, message]);
+			}
+			return new Promise(noop);
+		} };
+	const run = args => tool.execute("id", args, undefined, undefined, ctx);
+	for (const task of ["a", "b"]) await run({ agent: "worker", task });
+	await run({ command: "test" });
+	const send = id => run({ action: "send", id, message: "new evidence" });
+	assert.equal((await send(3)).isError, true);
+	assert.equal((await send(2)).isError, false);
+	assert.deepEqual(sent, [["b", "new evidence"]]);
+	boxes[0].report("cancel me");
+	boxes[1].report("keep me");
+	await run({ action: "stop", id: 1 });
+	assert.equal((await send(1)).isError, true);
+	boxes[0].report("too late");
+	const turn = () => hooks.turn_end({ outcome: "completed", entries: [] });
+	const batch = turn();
+	assert.equal(batch.entries.length, 1);
+	assert.match(batch.entries[0].content, /#2.*\nkeep me/);
+	assert.equal(turn(), undefined);
+	hooks.session_shutdown({}, ctx);
+});
+
 test("Bash subscriptions batch latest output, throttle and drop queued progress on unsubscribe", async t => {
 	t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
 	const { tool, messages, commands } = register(background);
