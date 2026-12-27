@@ -165,13 +165,18 @@ tool schemas or system-prompt rules to the main conversation:
   auto-compaction, and `/tree` branch summaries: separating verified facts from hypotheses,
   recording verification status of edits, preserving ruled-out approaches, and keeping recall
   pointers.
-- **Codex native compaction (on by default).** This requires a direct connection to the official
-  `openai-codex` service and does not work through Magpie. Pi always keeps its standard text
-  summary. With `nativeCompaction` enabled, the current Codex main model also compacts the full
+- **Codex native compaction (on by default).** This works with a direct `openai-codex` login, or
+  through a local Magpie gateway once its Codex provider hands on Codex's own compaction:
+  `magpie provider set codex compaction=native` (by default Magpie writes a summary of its own,
+  which the extension discards in favor of Pi's). Pi always keeps its standard text summary. With `nativeCompaction` enabled, the current Codex main model also compacts the full
   context window. Each compaction costs one extra request against your quota and may take longer.
   The session file stores the encrypted compaction object and its validation state. Compatible
   requests use the new window without appending the old tail. If the result is incompatible or
   no longer valid, requests fall back to Pi's text summary.
+  Your own messages stay in the new window word for word, because the encrypted object only
+  paraphrases them. A message over about 1,000 tokens (usually a pasted log) keeps only its
+  beginning and end, and all of them together stay under about 16,000 tokens, newest first;
+  `session_recall` finds the rest.
   Creation requires a recent matching Codex request to reuse the filtered input. A custom
   `/compact` focus, overflow recovery, blocked images, or no matching request (for example,
   immediately after `/resume`) uses text compaction only. Existing checkpoints can still be

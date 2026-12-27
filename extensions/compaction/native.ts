@@ -1,15 +1,27 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import { getCurrentTools, type Usage } from "@earendil-works/pi-ai";
+import { getCurrentTools, type Api, type Model, type Usage } from "@earendil-works/pi-ai";
 import {
 	buildSessionProjection, convertToLlm, getLatestCompactionEntry,
 	type CompactionEntry, type CompactionResult, type ExtensionAPI, type ExtensionContext, type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 
-const provider = "openai-codex";
-const api = "openai-codex-responses";
 const invalidation = "native_compaction_rejected";
 const official = (url: string) => /^https:\/\/chatgpt\.com\/backend-api(?:\/codex(?:\/responses)?)?\/?$/.test(url);
+const loopback = (url: string) => /^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):\d+(?:\/|$)/.test(url);
+
+type Route = Pick<Model<Api>, "provider" | "api" | "id" | "baseUrl">;
+const direct = (m: Route) => m.provider === "openai-codex" && m.api === "openai-codex-responses" && official(m.baseUrl);
+// A local magpie gateway hands on Codex's own item once its Codex provider has `compaction=native`.
+const gateway = (m: Route) => m.provider === "magpie" && m.api === "openai-responses" && m.id.startsWith("codex/") && loopback(m.baseUrl);
+const supported = (m: Route | undefined) => !!m && (direct(m) || gateway(m));
+
+// Like the Codex client, replay the user's own messages next to the checkpoint: it only paraphrases them.
+// A long one is mostly pasted text, which the checkpoint covers, so only its two ends stay.
+const maxMessageTokens = 1_000;
+const maxUserTokens = 16_000;
+const tokens = (text: string) => Math.ceil(Buffer.byteLength(text) / 4);
+
 const hash = (data: unknown) => createHash("sha256").update(JSON.stringify(data)).digest("hex");
 
 interface Item {
@@ -19,10 +31,12 @@ interface Item {
 }
 interface Checkpoint {
 	version: 1;
-	provider: typeof provider;
+	provider: string;
 	model: string;
 	accountHash: string;
 	contextHash: string;
+	/** Entry ids of the user messages to replay before the checkpoint */
+	users?: string[];
 	item: Item;
 }
 
@@ -38,9 +52,11 @@ function item(value: unknown): Item | undefined {
 
 async function identity(ctx: ExtensionContext) {
 	const model = ctx.model;
-	if (!model || model.provider !== provider || model.api !== api || !official(model.baseUrl)) return;
+	if (!model || !supported(model)) return;
 	const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
-	if (!auth.ok || !auth.apiKey || !official(auth.baseUrl ?? model.baseUrl)) return;
+	if (!auth.ok || !auth.apiKey || !supported({ ...model, baseUrl: auth.baseUrl ?? model.baseUrl })) return;
+	// The gateway holds the accounts. A checkpoint of another one is refused, which turn_end handles.
+	if (gateway(model)) return { model, apiKey: auth.apiKey, accountHash: hash(["gateway", model.baseUrl]) };
 	// Same account claim as Pi's Codex transport. Neither the token nor account ID is persisted.
 	const claims = JSON.parse(Buffer.from(auth.apiKey.split(".")[1], "base64url").toString());
 	const account = claims["https://api.openai.com/auth"]?.chatgpt_account_id;
@@ -78,23 +94,58 @@ function addUsage(a: Usage | undefined, b: Usage): Usage {
 	return result;
 }
 
+function plainText(content: unknown): string {
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "";
+	return content.flatMap(c => record(c) && typeof c.text === "string" ? [c.text] : []).join("\n");
+}
+
+function bounded(text: string): string {
+	if (tokens(text) <= maxMessageTokens) return text;
+	const bytes = Buffer.from(text), side = maxMessageTokens * 2;
+	// Do not cut inside a UTF-8 character.
+	let head = side, tail = bytes.length - side;
+	while ((bytes[head] & 0xc0) === 0x80) head--;
+	while ((bytes[tail] & 0xc0) === 0x80) tail++;
+	const omitted = bytes.subarray(head, tail).toString().length;
+	return `${bytes.subarray(0, head)}\n\n[... ${omitted} characters of this message were left out when the context was compacted. ` +
+		`The session file keeps all of it; session_recall can search it. ...]\n\n${bytes.subarray(tail)}`;
+}
+
+// Newest first. Only what the compacted request itself carried: a filter may have hidden the rest.
+function selectUsers(branch: SessionEntry[], input: unknown[]): string[] {
+	const sent = new Set(input.map(i => record(i) && i.role === "user" ? plainText(i.content) : ""));
+	const ids: string[] = [];
+	let room = maxUserTokens;
+	for (const entry of branch.toReversed()) {
+		if (entry.type !== "message" || entry.message.role !== "user") continue;
+		const text = plainText(entry.message.content), short = bounded(text);
+		if (!text.trim() || (!sent.has(text) && !sent.has(short))) continue;
+		room -= tokens(short);
+		if (room < 0) break;
+		ids.unshift(entry.id);
+	}
+	return ids;
+}
+
 interface Replay {
 	entry: CompactionEntry;
 	accountHash: string;
 	item: Item;
+	users: unknown[];
 	kept: AgentMessage[];
 }
 
-function replay(branch: SessionEntry[], model: string): Replay | undefined {
+function replay(branch: SessionEntry[], model: Route): Replay | undefined {
 	const entry = getLatestCompactionEntry(branch);
 	if (!entry || !record(entry.details)) return;
 	const state = entry.details.nativeCompaction;
-	if (!record(state) || state.version !== 1 || state.provider !== provider || state.model !== model || typeof state.accountHash !== "string") return;
+	if (!record(state) || state.version !== 1 || state.provider !== model.provider || state.model !== model.id || typeof state.accountHash !== "string") return;
 	const checkpoint = item(state.item);
 	if (!checkpoint) return;
 	const at = branch.indexOf(entry);
 	const covered = branch.slice(0, at);
-	if (state.contextHash !== contextHash(covered, entry.summary, entry.firstKeptEntryId, checkpoint, model, state.accountHash)) return;
+	if (state.contextHash !== contextHash(covered, entry.summary, entry.firstKeptEntryId, checkpoint, model.id, state.accountHash)) return;
 	for (const e of branch.slice(at + 1)) {
 		if (e.type === "custom" && e.customType === invalidation && e.data === entry.id) return;
 		if (e.type === "context_edit" && covered.some(old => old.id === e.targetId)) return;
@@ -102,7 +153,10 @@ function replay(branch: SessionEntry[], model: string): Replay | undefined {
 	const messages = buildSessionProjection(branch.slice(0, at + 1), entry.id).messages;
 	const cut = messages.findIndex(m => m.role === "compactionSummary");
 	if (cut < 0) return;
-	return { entry, accountHash: state.accountHash, item: checkpoint, kept: messages.slice(cut + 1) };
+	const ids = new Set(Array.isArray(state.users) ? state.users : []);
+	const users = covered.flatMap(e => ids.has(e.id) && e.type === "message" && e.message.role === "user"
+		? [{ role: "user", content: [{ type: "input_text", text: bounded(plainText(e.message.content)) }] }] : []);
+	return { entry, accountHash: state.accountHash, item: checkpoint, users, kept: messages.slice(cut + 1) };
 }
 
 // Pi has no native compaction message type. Mark the kept span *only in the request copy*
@@ -143,7 +197,7 @@ function replace(input: unknown[], marked: Marked) {
 	// Codex pins the initial effort in the request and updates it in the transcript.
 	// Carry the last update forward, otherwise removing this span silently resets effort.
 	const update = input.slice(start + 1, end).findLast(i => record(i) && i.type === "configuration_update");
-	return [...input.slice(0, summary), marked.plan.item, ...(update ? [update] : []),
+	return [...input.slice(0, summary), ...marked.plan.users, marked.plan.item, ...(update ? [update] : []),
 		...input.slice(summary + 1, start), ...input.slice(end + 1)];
 }
 
@@ -162,15 +216,16 @@ export function installNativeCompaction(pi: ExtensionAPI, enabled: (cwd: string)
 	let last: Window | undefined;
 	let active: string | undefined;
 	let retry: string | undefined;
+	let gatewaySummarizes = false;
 	const reset = () => { pending = undefined; active = undefined; retry = undefined; last = undefined; };
 	pi.on("session_start", reset);
 	pi.on("turn_start", reset);
 	pi.on("context_with_system", ({ messages }, ctx) => {
 		pending = undefined;
-		if (ctx.model?.provider !== provider || ctx.model.api !== api || !official(ctx.model.baseUrl) ||
+		if (!ctx.model || !supported(ctx.model) ||
 			!messages.some(m => m.role === "compactionSummary") || !enabled(ctx.cwd)) return;
 		const branch = ctx.sessionManager.getBranch();
-		const plan = replay(branch, ctx.model.id);
+		const plan = replay(branch, ctx.model);
 		if (!plan) return;
 		pending = mark(messages, plan);
 		if (pending) return { messages: pending.messages };
@@ -180,8 +235,8 @@ export function installNativeCompaction(pi: ExtensionAPI, enabled: (cwd: string)
 		pending = undefined;
 		active = undefined;
 		last = undefined;
-		if (!record(payload) || !Array.isArray(payload.input) || (!marked && ctx.model?.provider !== provider)) return;
-		const auth = ctx.model?.provider === provider && payload.model === ctx.model.id && payload.store === false && enabled(ctx.cwd)
+		if (!record(payload) || !Array.isArray(payload.input) || (!marked && !supported(ctx.model))) return;
+		const auth = ctx.model && supported(ctx.model) && payload.model === ctx.model.id && payload.store === false && enabled(ctx.cwd)
 			? await identity(ctx).catch(() => undefined) : undefined;
 		const replacement = auth && marked && marked.plan.accountHash === auth.accountHash ? replace(payload.input, marked) : undefined;
 		if (replacement && marked) active = marked.plan.entry.id;
@@ -204,11 +259,12 @@ export function installNativeCompaction(pi: ExtensionAPI, enabled: (cwd: string)
 		const id = active;
 		active = undefined;
 		const m = event.message;
-		if (!id || ctx.signal?.aborted || m.role !== "assistant" || m.stopReason !== "error" || m.provider !== provider ||
+		if (!id || ctx.signal?.aborted || m.role !== "assistant" || m.stopReason !== "error" || m.provider !== ctx.model?.provider ||
 			getLatestCompactionEntry(ctx.sessionManager.getBranch())?.id !== id) return;
 		const error = m.errorMessage ?? "";
 		if (!/compaction|encrypted[_ ]content/i.test(error) ||
-			!/invalid|unsupported|not supported|unknown|cannot be verified|could not be verified|decrypt/i.test(error)) return;
+			// The last one is the gateway's: it has only another account left for this model.
+			!/invalid|unsupported|not supported|unknown|cannot be verified|could not be verified|decrypt|compacted natively by/i.test(error)) return;
 		if (ctx.hasUI) ctx.ui.notify("Codex 拒绝了压缩记录，已回退到文本摘要。", "warning");
 		const entries = [...event.entries, { type: "custom" as const, customType: invalidation, data: id }];
 		if (!m.content.length && !event.toolResults.length) {
@@ -226,7 +282,7 @@ export function installNativeCompaction(pi: ExtensionAPI, enabled: (cwd: string)
 
 	return async (ctx: ExtensionContext, branch: SessionEntry[], baseline: CompactionResult, signal?: AbortSignal): Promise<CompactionResult> => {
 		const window = last;
-		if (!window || ctx.model?.provider !== provider || window.session !== ctx.sessionManager.getSessionId() ||
+		if (!window || !supported(ctx.model) || (gatewaySummarizes && gateway(ctx.model!)) || window.session !== ctx.sessionManager.getSessionId() ||
 			!enabled(ctx.cwd) || signal?.aborted) return baseline;
 		try {
 			const auth = await identity(ctx);
@@ -252,7 +308,7 @@ export function installNativeCompaction(pi: ExtensionAPI, enabled: (cwd: string)
 				signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
 				headers: { "x-codex-beta-features": "remote_compaction_v2" },
 				onPayload(payload, target) {
-					if (!record(payload) || !Array.isArray(payload.input) || target.provider !== provider || !official(target.baseUrl) ||
+					if (!record(payload) || !Array.isArray(payload.input) || !supported(target) ||
 						payload.model !== model.id || payload.store !== false) throw Error("Unexpected Codex request");
 					// Tools are needed to serialize grammar calls but already declared in the original window.
 					const delta = payload.input.filter(i => i.role !== "developer" && i.type !== "additional_tools");
@@ -275,8 +331,14 @@ export function installNativeCompaction(pi: ExtensionAPI, enabled: (cwd: string)
 				if (ctx.hasUI) ctx.ui.notify("Codex 原生压缩未完成，保留文本摘要。", "warning");
 				return { ...baseline, usage };
 			}
+			// Without that setting magpie writes a plain summary of its own: Pi's says more.
+			if (items[0].encrypted_content.startsWith("magpie")) {
+				gatewaySummarizes = true;
+				if (ctx.hasUI) ctx.ui.notify("magpie 没有使用 Codex 原生压缩，保留文本摘要。开启：magpie provider set codex compaction=native", "warning");
+				return { ...baseline, usage };
+			}
 			const state: Checkpoint = {
-				version: 1, provider, model: model.id, accountHash, item: items[0],
+				version: 1, provider: model.provider, model: model.id, accountHash, item: items[0], users: selectUsers(branch, window.payload.input),
 				contextHash: contextHash(branch, baseline.summary, baseline.firstKeptEntryId, items[0], model.id, accountHash),
 			};
 			return { ...baseline, usage,

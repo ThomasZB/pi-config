@@ -22,7 +22,12 @@ function stream(item, tokens = 50) {
 	});
 }
 
-async function setup(t, settings, filter) {
+const refusals = [
+	{ code: "invalid_encrypted_content", message: "The encrypted content for item cmp_test could not be verified. Reason: Encrypted content could not be decrypted or parsed." },
+	{ message: "The conversation was compacted natively by ChatGPT, and only that key or account can read the compaction it sealed, so magpie doesn't send it to another account" },
+];
+
+async function setup(t, settings, filter, refusal = refusals[0]) {
 	const cwd = mkdtempSync(join(tmpdir(), "pi-recovery-"));
 	t.after(() => rmSync(cwd, { recursive: true, force: true }));
 	mkdirSync(join(cwd, ".pi"));
@@ -37,7 +42,7 @@ async function setup(t, settings, filter) {
 			return stream({ type: "compaction", id: "cmp_test", encrypted_content: "opaque" });
 		}
 		if (input.some(i => i.type === "compaction")) {
-			return Response.json({ error: { code: "invalid_encrypted_content", message: "Invalid encrypted content in compaction" } }, { status: 400 });
+			return Response.json({ error: refusal }, { status: 400 });
 		}
 		return stream({ type: "message", role: "assistant", id: `msg_${requests.length}`, status: "completed",
 			content: [{ type: "output_text", text: `reply-${requests.length}`, annotations: [] }] },
@@ -66,8 +71,8 @@ async function setup(t, settings, filter) {
 }
 
 // Exercise actual Pi turn boundaries. A turn_end continuation alone does not retry an error.
-test("Codex defaults to native compaction and retries a rejected checkpoint once with the saved text window", async t => {
-	const { session, sessionManager, requests, errors, cwd } = await setup(t, {});
+for (const refusal of refusals) test(`Codex defaults to native compaction and retries once with the saved text window: ${refusal.message.slice(0, 40)}`, async t => {
+	const { session, sessionManager, requests, errors, cwd } = await setup(t, {}, undefined, refusal);
 	await session.compact();
 	assert.deepEqual(errors, []);
 	const checkpoint = sessionManager.getLeafEntry();
@@ -79,7 +84,8 @@ test("Codex defaults to native compaction and retries a rejected checkpoint once
 	const follow = requests.slice(original);
 	assert.equal(follow.length, 2);
 	assert.ok(follow[0].some(i => i.type === "compaction"));
-	assert.doesNotMatch(JSON.stringify(follow[0]), /recent tail/);
+	assert.doesNotMatch(JSON.stringify(follow[0]), /reply-/);
+	assert.match(JSON.stringify(follow[0]), /recent tail/);
 	assert.ok(!follow[1].some(i => i.type === "compaction"));
 	assert.ok(JSON.stringify(follow[1]).includes(checkpoint.summary.trim().split("\n")[0]));
 	assert.match(JSON.stringify(follow[1]), /recent tail/);

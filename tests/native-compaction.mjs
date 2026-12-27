@@ -6,6 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { zstdDecompressSync } from "node:zlib";
 import { streamSimple } from "@earendil-works/pi-ai/api/openai-codex-responses";
+import { streamSimple as streamGateway } from "@earendil-works/pi-ai/api/openai-responses";
 import { openaiCodexProvider } from "@earendil-works/pi-ai/providers/openai-codex";
 import { convertToLlm, SessionManager } from "@earendil-works/pi-coding-agent";
 import { installNativeCompaction } from "./extensions/compaction/native.ts";
@@ -13,11 +14,13 @@ import research from "./extensions/research.ts";
 
 delete process.env.PI_CONFIG_SUBAGENT;
 const [model, otherModel] = openaiCodexProvider().getModels();
+const gatewayModel = { ...model, provider: "magpie", api: "openai-responses", id: `codex/${model.id}`, baseUrl: "http://127.0.0.1:3425/v1" };
 const user = content => ({ role: "user", content, timestamp: Date.now() });
 const text = text => ({ type: "text", text });
 const wireUser = text => ({ role: "user", content: [{ type: "input_text", text }] });
 const developer = { role: "developer", content: "system prompt" };
 const trigger = { type: "compaction_trigger" };
+const covered = ["old prefix", "inspect"].map(wireUser); // The user's messages stay, word for word.
 const checkpoint = n => ({ type: "compaction", id: `cmp_${n}`, encrypted_content: `opaque-${n}` });
 const account = "fixture-account";
 function token(id) {
@@ -71,7 +74,7 @@ function client(sm, requests, { selected = model, routed = selected, id = accoun
 		cwd: sm.getCwd(), sessionManager: sm, model: selected,
 		modelRegistry: {
 			getApiKeyAndHeaders: async () => ({ ok: true, apiKey }),
-			streamSimple: (target, context, options) => streamSimple(target, context, { ...options, transport: "sse", env: {} }),
+			streamSimple: (target, context, options) => (target.api === model.api ? streamSimple : streamGateway)(target, context, { ...options, transport: "sse", env: {} }),
 		},
 	};
 	const enhance = installNativeCompaction({
@@ -110,7 +113,7 @@ function client(sm, requests, { selected = model, routed = selected, id = accoun
 	return { compact, request, enhance: (baseline, signal) => enhance(ctx, sm.getBranch(), baseline, signal) };
 }
 
-test("Codex compacts the entire rendered window; replay keeps research and new input, not the covered tool tail", async t => {
+test("Codex compacts the entire rendered window; replay keeps the user's words, research and new input, not the covered tool tail", async t => {
 	const { sm, requests, baseline } = fixture(t);
 	sm.appendCustomEntry("research-focus", "follow the evidence");
 	const pi = client(sm, requests);
@@ -128,9 +131,9 @@ test("Codex compacts the entire rendered window; replay keeps research and new i
 	sm.appendMessage(user("next question"));
 	for (const instance of [pi, client(sm, requests, { researchFirst: true })]) {
 		const input = await instance.request();
-		const focus = input[2].content[0].text;
+		const focus = input[4].content[0].text;
 		assert.match(focus, /follow the evidence$/);
-		assert.deepEqual(input, [developer, checkpoint(1), wireUser(focus), wireUser("inspect"), wireUser("next question")]);
+		assert.deepEqual(input, [developer, ...covered, checkpoint(1), wireUser(focus), wireUser("inspect"), wireUser("next question")]);
 	}
 });
 
@@ -141,20 +144,20 @@ test("recompaction chains checkpoints; resume, fork and sibling branches select 
 	const next = sm.appendMessage(user("delta"));
 	sm.appendCustomMessageEntry("update", "new evidence", false);
 	await pi.compact({ ...baseline, firstKeptEntryId: next, summary: "second summary" });
-	assert.deepEqual(requests.at(-1).payload.input, [developer, checkpoint(1), wireUser("delta"), wireUser("new evidence"), trigger]);
+	assert.deepEqual(requests.at(-1).payload.input, [developer, ...covered, checkpoint(1), wireUser("delta"), wireUser("new evidence"), trigger]);
 	sm.appendMessage(user("after second"));
 	const file = sm.getSessionFile();
 	const saved = readFileSync(file, "utf8");
 	for (const secret of [account, token(account), "fixture-user"]) assert.ok(!saved.includes(secret));
 	const resumed = SessionManager.open(file, dir);
-	const expected = [developer, checkpoint(2), wireUser("after second")];
+	const expected = [developer, ...covered, wireUser("delta"), checkpoint(2), wireUser("after second")];
 	assert.deepEqual(await client(resumed, requests).request(), expected);
 	const fork = SessionManager.open(resumed.createBranchedSession(resumed.getLeafId()), dir);
 	const branch = client(fork, requests);
 	assert.deepEqual(await branch.request(), expected);
 	fork.branch(first);
 	fork.appendMessage(user("sibling"));
-	assert.deepEqual(await branch.request(), [developer, checkpoint(1), wireUser("sibling")]);
+	assert.deepEqual(await branch.request(), [developer, ...covered, checkpoint(1), wireUser("sibling")]);
 	fork.branch(prefix);
 	fork.appendMessage(user("before either"));
 	assert.deepEqual(await branch.request(), [developer, wireUser("old prefix"), wireUser("before either")]);
@@ -167,7 +170,7 @@ test("the last effort update within the compacted tool tail survives replay", as
 	sm.appendMessage(user("after"));
 	const input = await pi.request();
 	assert.equal(requests.at(-1).payload.reasoning.effort, "low");
-	assert.deepEqual(input, [developer, checkpoint(1), { type: "configuration_update", reasoning: { effort: "high" } }, wireUser("after")]);
+	assert.deepEqual(input, [developer, ...covered, checkpoint(1), { type: "configuration_update", reasoning: { effort: "high" } }, wireUser("after")]);
 });
 
 test("a missing or ambiguous checkpoint never replaces the text result", async t => {
@@ -215,7 +218,7 @@ test("model, account and settings gate replay without destroying the portable su
 	await assertTextFallback(client(sm, requests, { id: "different" }));
 	// The actual target can change between context_with_system and the provider request.
 	await assertTextFallback(client(sm, requests, { routed: otherModel }));
-	assert.deepEqual(await pi.request(), [developer, checkpoint(1), wireUser("new turn")]);
+	assert.deepEqual(await pi.request(), [developer, ...covered, checkpoint(1), wireUser("new turn")]);
 });
 
 test("tampered session data and later edits to covered context fall back to Pi's intact text window", async t => {
@@ -232,4 +235,52 @@ test("tampered session data and later edits to covered context fall back to Pi's
 	writeFileSync(file, original);
 	sm.appendContextEdit(baseline.firstKeptEntryId, { content: "corrected request" });
 	await assertTextFallback(pi);
+});
+
+const size = input => Buffer.byteLength(input.filter(i => i.role === "user").map(i => i.content[0].text).join("")) / 4;
+
+test("a pasted log keeps the words around it across compactions; the user's messages share one budget", async t => {
+	const { sm, requests, baseline } = fixture(t);
+	const pi = client(sm, requests);
+	const log = "2026-12-27 传感器 frame dropped\n".repeat(4_000);
+	sm.appendMessage(user(`为什么会丢帧？\n${log}只改 driver.cpp，别动标定。`));
+	await pi.compact(baseline);
+	for (const n of [1, 2]) {
+		sm.appendMessage(user(`next ${n}`));
+		const kept = (await pi.request())[3].content[0].text;
+		assert.match(kept, /^为什么会丢帧？/);
+		assert.match(kept, /只改 driver\.cpp，别动标定。$/);
+		assert.match(kept, /\d{5} characters of this message were left out.*session_recall/);
+		assert.ok(!kept.includes("\ufffd"));
+		assert.ok(kept.length < 4_300);
+		await pi.compact({ ...baseline, summary: `summary ${n}` });
+	}
+	for (let i = 0; i < 40; i++) sm.appendMessage(user(`message ${i} ${"x".repeat(3_000)}`));
+	await pi.compact({ ...baseline, summary: "last" });
+	const input = await pi.request();
+	assert.ok(size(input) > 14_000 && size(input) <= 16_000);
+	assert.match(input.at(-2).content[0].text, /^message 39 /);
+	assert.equal(input.at(-1).type, "compaction");
+});
+
+test("a local magpie gateway replays Codex's own item, and its plain summary never replaces Pi's", async t => {
+	const { sm, requests, baseline } = fixture(t);
+	const remote = client(sm, requests, { selected: { ...gatewayModel, baseUrl: "http://example.invalid:3425/v1" } });
+	await remote.request();
+	assert.equal(await remote.enhance(baseline), baseline);
+	const pi = client(sm, requests, { selected: gatewayModel });
+	await pi.compact(baseline);
+	assert.equal(requests.at(-1).url, "http://127.0.0.1:3425/v1/responses");
+	sm.appendMessage(user("new turn"));
+	assert.deepEqual((await pi.request()).slice(1), [...covered, checkpoint(1), wireUser("new turn")]);
+	await assertTextFallback(client(sm, requests)); // Another route is another account as far as Pi can tell.
+
+	const plain = fixture(t, () => [{ type: "compaction", id: "cmp_1", encrypted_content: "magpie1:c3VtbWFyeQ==" }]);
+	const summarized = client(plain.sm, plain.requests, { selected: gatewayModel });
+	await summarized.request();
+	assert.deepEqual((await summarized.enhance(plain.baseline)).details, plain.baseline.details);
+	await summarized.request();
+	const before = plain.requests.length;
+	assert.equal(await summarized.enhance(plain.baseline), plain.baseline); // Asked once, not at every compaction.
+	assert.equal(plain.requests.length, before);
 });
