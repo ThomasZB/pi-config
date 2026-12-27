@@ -1249,7 +1249,7 @@ export default function compactionModelExtension(pi: ExtensionAPI): void {
 		const local = readJsonSettings(path.join(cwd, ".pi", "settings.json"));
 		const global = readJsonSettings(path.join(getAgentDir(), "settings.json"));
 		// A separate compaction request must not bypass Pi's image filter.
-		return (local?.nativeCompaction ?? global?.nativeCompaction) === true &&
+		return (local?.nativeCompaction ?? global?.nativeCompaction ?? true) === true &&
 			!(local?.images?.blockImages ?? global?.images?.blockImages);
 	});
 	pi.registerFlag("fast-model", {

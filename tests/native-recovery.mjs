@@ -66,8 +66,8 @@ async function setup(t, settings, filter) {
 }
 
 // Exercise actual Pi turn boundaries. A turn_end continuation alone does not retry an error.
-test("a rejected Codex checkpoint falls back once, keeping the prior summary and tail on disk", async t => {
-	const { session, sessionManager, requests, errors, cwd } = await setup(t, { nativeCompaction: true });
+test("Codex defaults to native compaction and retries a rejected checkpoint once with the saved text window", async t => {
+	const { session, sessionManager, requests, errors, cwd } = await setup(t, {});
 	await session.compact();
 	assert.deepEqual(errors, []);
 	const checkpoint = sessionManager.getLeafEntry();
@@ -106,8 +106,8 @@ test("turn_end compacts the filtered prompt and just-finished answer, not hidden
 	assert.doesNotMatch(JSON.stringify(native[0]), /very old history/);
 });
 
-test("without the opt-in a normal compact issues no additional request", async t => {
-	const { session, sessionManager, requests, errors } = await setup(t, {});
+test("explicitly disabling native compaction issues no additional request", async t => {
+	const { session, sessionManager, requests, errors } = await setup(t, { nativeCompaction: false });
 	await session.compact();
 	assert.deepEqual(errors, []);
 	assert.equal(sessionManager.getLeafEntry().type, "compaction");

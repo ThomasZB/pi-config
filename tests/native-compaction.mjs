@@ -192,7 +192,7 @@ async function assertTextFallback(pi) {
 	assert.deepEqual((await pi.request()).map(normalize), plain.map(normalize));
 }
 
-test("model, account and opt-in gate replay without destroying the portable summary or checkpoint", async t => {
+test("model, account and settings gate replay without destroying the portable summary or checkpoint", async t => {
 	const { sm, requests, baseline } = fixture(t);
 	const pi = client(sm, requests);
 	const off = client(sm, requests, { enabled: false });
@@ -205,6 +205,12 @@ test("model, account and opt-in gate replay without destroying the portable summ
 	sm.appendMessage(user("new turn"));
 	await assertTextFallback(off);
 	await assertTextFallback(proxy);
+	// Even a matching model ID and official URL cannot opt a different provider or API into Codex replay.
+	for (const override of [{ provider: "magpie" }, { provider: "openai" }, { api: "openai-responses" }]) {
+		const other = client(sm, requests, { selected: { ...model, ...override } });
+		await assertTextFallback(other);
+		assert.equal(await other.enhance(baseline), baseline);
+	}
 	await assertTextFallback(client(sm, requests, { selected: otherModel }));
 	await assertTextFallback(client(sm, requests, { id: "different" }));
 	// The actual target can change between context_with_system and the provider request.

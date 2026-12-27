@@ -165,7 +165,7 @@ tool schemas or system-prompt rules to the main conversation:
   auto-compaction, and `/tree` branch summaries: separating verified facts from hypotheses,
   recording verification status of edits, preserving ruled-out approaches, and keeping recall
   pointers.
-- **Optional Codex native compaction.** This requires a direct connection to the official
+- **Codex native compaction (on by default).** This requires a direct connection to the official
   `openai-codex` service and does not work through Magpie. Pi always keeps its standard text
   summary. With `nativeCompaction` enabled, the current Codex main model also compacts the full
   context window. Each compaction costs one extra request against your quota and may take longer.
@@ -321,8 +321,8 @@ With `pi install` or an existing configuration, check these values in your own `
 - `autoCompact` accepts percentages or token counts. The example recommends `"80%"`. If omitted,
   Pi's native compaction settings apply. Use `"auto"` for the native threshold or `"off"` to
   disable automatic threshold compaction.
-- Set `"nativeCompaction": true` to enable [Codex native compaction](#adaptive-compaction)
-  (default `false`). Project `.pi/settings.json` overrides global `~/.pi/agent/settings.json`.
+- Set `"nativeCompaction": false` to disable [Codex native compaction](#adaptive-compaction)
+  (default `true`). Project `.pi/settings.json` overrides global `~/.pi/agent/settings.json`.
   Turning it off leaves existing session records intact.
 - `subagent.scout` defaults to `{ "timeoutSeconds": 600, "idleTimeoutSeconds": 120, "maxTurns": 50 }`.
 - `web`: `{ "deepseekApiKeyEnv": "DEEPSEEK_API_KEY" }` (optional `tavilyApiKeyEnv` / `TAVILY_API_KEY`).

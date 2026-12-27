@@ -7,7 +7,7 @@
     "scout": { "timeoutSeconds": 600, "idleTimeoutSeconds": 120, "maxTurns": 50 }
   },
   "autoCompact": "80%",
-  "nativeCompaction": false,
+  "nativeCompaction": true,
   "web": {
     "deepseekApiKeyEnv": "DEEPSEEK_API_KEY"
   },
