@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { Socket } from "node:net";
 import { tmpdir } from "node:os";
@@ -67,14 +68,17 @@ function fixture(t, nativeOutput = n => [checkpoint(n)]) {
 	return { dir, sm, requests, prefix, baseline };
 }
 
-function client(sm, requests, { selected = model, routed = selected, id = account, enabled = true, researchFirst = false, reasoning } = {}) {
+function client(sm, requests, { selected = model, routed = selected, authBase, compactBase, id = account, enabled = true, researchFirst = false, reasoning } = {}) {
 	const hooks = {}, notes = {};
 	const apiKey = token(id);
 	const ctx = {
 		cwd: sm.getCwd(), sessionManager: sm, model: selected,
 		modelRegistry: {
-			getApiKeyAndHeaders: async () => ({ ok: true, apiKey }),
-			streamSimple: (target, context, options) => (target.api === model.api ? streamSimple : streamGateway)(target, context, { ...options, transport: "sse", env: {} }),
+			getApiKeyAndHeaders: async () => ({ ok: true, apiKey, baseUrl: authBase }),
+			streamSimple: (target, context, options) => {
+				const baseUrl = (options.onProviderStreamEvent && compactBase) || authBase || target.baseUrl;
+				return (target.api === model.api ? streamSimple : streamGateway)({ ...target, baseUrl }, context, { ...options, transport: "sse", env: {} });
+			},
 		},
 	};
 	const enhance = installNativeCompaction({
@@ -237,6 +241,47 @@ test("tampered session data and later edits to covered context fall back to Pi's
 	await assertTextFallback(pi);
 });
 
+test("only sent occurrences of repeated user messages survive compaction and replay", async t => {
+	const { sm, requests, baseline, prefix } = fixture(t);
+	const pi = client(sm, requests);
+	const duplicate = sm.appendMessage(user("old prefix"));
+	sm.appendContextEdit(prefix, null);
+	await pi.compact(baseline);
+	assert.deepEqual(sm.getLeafEntry().details.nativeCompaction.users, [baseline.firstKeptEntryId, duplicate]);
+	const next = sm.appendMessage(user("old prefix"));
+	await pi.compact(baseline);
+	assert.deepEqual(sm.getLeafEntry().details.nativeCompaction.users, [baseline.firstKeptEntryId, duplicate, next]);
+	assert.deepEqual(await pi.request(), [developer, wireUser("inspect"), wireUser("old prefix"), wireUser("old prefix"), checkpoint(2)]);
+});
+
+test("replay verifies the user selection; legacy checkpoints never trust unbound IDs", async t => {
+	const { sm, requests, baseline, prefix, dir } = fixture(t);
+	sm.appendContextEdit(prefix, null);
+	const branch = sm.getBranch();
+	await client(sm, requests).compact(baseline);
+	const file = sm.getSessionFile();
+	const lines = readFileSync(file, "utf8").trim().split("\n").map(line => JSON.parse(line));
+	const state = lines.find(e => e.type === "compaction").details.nativeCompaction;
+	const reopen = () => {
+		writeFileSync(file, lines.map(e => JSON.stringify(e)).join("\n") + "\n");
+		return client(SessionManager.open(file, dir), requests);
+	};
+	assert.deepEqual(state.users, [baseline.firstKeptEntryId]);
+	state.users.push(prefix);
+	await assertTextFallback(reopen());
+	delete state.users;
+	await assertTextFallback(reopen());
+	// The original v1 digest covered message and edit entries, but not labels or user IDs.
+	const hash = data => createHash("sha256").update(JSON.stringify(data)).digest("hex");
+	const legacy = createHash("sha256");
+	for (const { parentId, ...entry } of branch) if (entry.type !== "label") legacy.update(hash(entry));
+	state.version = 1;
+	state.contextHash = legacy.update(hash([baseline.summary, baseline.firstKeptEntryId, state.item, model.id, state.accountHash])).digest("hex");
+	assert.deepEqual(await reopen().request(), [developer, checkpoint(1)]);
+	state.users = [prefix];
+	assert.deepEqual(await reopen().request(), [developer, checkpoint(1)]);
+});
+
 const size = input => Buffer.byteLength(input.filter(i => i.role === "user").map(i => i.content[0].text).join("")) / 4;
 
 test("a pasted log keeps the words around it across compactions; the user's messages share one budget", async t => {
@@ -263,6 +308,21 @@ test("a pasted log keeps the words around it across compactions; the user's mess
 	assert.equal(input.at(-1).type, "compaction");
 });
 
+test("gateway checkpoints follow the effective auth URL and never compact through a different target", async t => {
+	const { sm, requests, baseline } = fixture(t);
+	const authBase = "http://localhost:8731/v1", other = "http://localhost:8732/v1";
+	const pi = client(sm, requests, { selected: gatewayModel, authBase });
+	await pi.compact(baseline);
+	assert.equal(requests.at(-1).url, `${authBase}/responses`);
+	assert.deepEqual((await pi.request()).slice(1), [...covered, checkpoint(1)]);
+	await assertTextFallback(client(sm, requests, { selected: gatewayModel, authBase: other }));
+	const rerouted = client(sm, requests, { selected: gatewayModel, authBase, compactBase: other });
+	await rerouted.request();
+	const before = requests.length;
+	assert.equal((await rerouted.enhance(baseline)).details.nativeCompaction, undefined);
+	assert.equal(requests.length, before);
+});
+
 test("a local magpie gateway replays Codex's own item, and its plain summary never replaces Pi's", async t => {
 	const { sm, requests, baseline } = fixture(t);
 	const remote = client(sm, requests, { selected: { ...gatewayModel, baseUrl: "http://example.invalid:3425/v1" } });
@@ -275,12 +335,16 @@ test("a local magpie gateway replays Codex's own item, and its plain summary nev
 	assert.deepEqual((await pi.request()).slice(1), [...covered, checkpoint(1), wireUser("new turn")]);
 	await assertTextFallback(client(sm, requests)); // Another route is another account as far as Pi can tell.
 
-	const plain = fixture(t, () => [{ type: "compaction", id: "cmp_1", encrypted_content: "magpie1:c3VtbWFyeQ==" }]);
-	const summarized = client(plain.sm, plain.requests, { selected: gatewayModel });
+	const plain = fixture(t, n => [n === 1 ? { ...checkpoint(n), encrypted_content: "magpie1:c3VtbWFyeQ==" } : checkpoint(n)]);
+	const selected = { ...gatewayModel };
+	const summarized = client(plain.sm, plain.requests, { selected });
 	await summarized.request();
 	assert.deepEqual((await summarized.enhance(plain.baseline)).details, plain.baseline.details);
 	await summarized.request();
 	const before = plain.requests.length;
 	assert.equal(await summarized.enhance(plain.baseline), plain.baseline); // Asked once, not at every compaction.
 	assert.equal(plain.requests.length, before);
+	selected.baseUrl = "http://127.0.0.1:3436/v1";
+	await summarized.compact(plain.baseline);
+	assert.deepEqual(plain.sm.getLeafEntry().details.nativeCompaction.item, checkpoint(2));
 });
