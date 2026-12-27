@@ -75,6 +75,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 
 import { fuzzyFilter, Input, SelectList, truncateToWidth } from "@earendil-works/pi-tui";
+import { installNativeCompaction } from "./compaction/native.ts";
 
 const VALID_THINKING_LEVELS: readonly ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
@@ -114,6 +115,8 @@ type RawAutoCompactValue = boolean | number | string | RawAutoCompactObject;
 
 interface RawSettingsFile {
 	autoCompact?: RawAutoCompactValue;
+	nativeCompaction?: boolean;
+	images?: { blockImages?: boolean };
 	fastModel?: string | string[];
 	fastThinkingLevel?: string;
 	fast?: {
@@ -1242,6 +1245,13 @@ function collectPreviousHookBranchFiles(entries: SessionEntry[]): {
 }
 
 export default function compactionModelExtension(pi: ExtensionAPI): void {
+	const enhance = installNativeCompaction(pi, cwd => {
+		const local = readJsonSettings(path.join(cwd, ".pi", "settings.json"));
+		const global = readJsonSettings(path.join(getAgentDir(), "settings.json"));
+		// A separate compaction request must not bypass Pi's image filter.
+		return (local?.nativeCompaction ?? global?.nativeCompaction) === true &&
+			!(local?.images?.blockImages ?? global?.images?.blockImages);
+	});
 	pi.registerFlag("fast-model", {
 		description: "Lightweight model for compaction, scout exploration, and branch summaries (e.g. anthropic/claude-haiku-4-5)",
 		type: "string",
@@ -1334,7 +1344,8 @@ export default function compactionModelExtension(pi: ExtensionAPI): void {
 			}
 		}
 
-		const plan = planBoundaryCompaction(ctx.sessionManager.getBranch(), {
+		const branch = ctx.sessionManager.getBranch();
+		const plan = planBoundaryCompaction(branch, {
 			currentTokens,
 			triggerTokens: ac.triggerTokens,
 			keepRecentTokens: resolveKeepRecentTokens(pi, ctx.cwd, ctx.model),
@@ -1415,6 +1426,12 @@ export default function compactionModelExtension(pi: ExtensionAPI): void {
 				);
 			}
 
+			// Pending drafts aren't in the captured branch. A custom summary request also
+			// needs the text path: the Codex trigger has no custom instructions field.
+			if (!event.entries.length && !ac.customInstructions?.trim()) {
+				result = await enhance(ctx, branch, result, ctx.signal);
+			}
+			if (ctx.signal?.aborted) return;
 			const estimatedAfter = tokensAfterCompaction(plan, result.summary);
 			lastAutoCompactPostTokens = estimatedAfter;
 			midTurnFailures = 0;
@@ -1568,15 +1585,9 @@ export default function compactionModelExtension(pi: ExtensionAPI): void {
 			);
 			lastAutoCompactPostTokens = plan ? tokensAfterCompaction(plan, result.summary) : undefined;
 
-			return {
-				compaction: {
-					summary: result.summary,
-					firstKeptEntryId: result.firstKeptEntryId,
-					tokensBefore: result.tokensBefore,
-					usage: result.usage,
-					details: result.details,
-				},
-			};
+			const compaction = effectiveCustomInstructions?.trim() || event.reason === "overflow"
+				? result : await enhance(ctx, branchEntries, result, signal);
+			return signal.aborted ? { cancel: true } : { compaction };
 		} catch {
 			if (signal.aborted) {
 				return { cancel: true };

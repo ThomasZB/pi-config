@@ -103,6 +103,9 @@ pi install git+https://github.com/ThomasZB/pi-config.git
 - 回合边界触发：在 `turn_end` 边界通过 `CompactionEntryDraft` 触发压缩（并以 `agent_settled` 兜底），不会在多步工具循环执行到一半时强行中断。同时拦截 `session_before_compact`，让 `/autocompact off` 和自定义阈值即时生效。
 - 尾部保留与防抖：压缩时保留的近期对话长度会根据「阈值扣掉系统提示词、工具定义和摘要后剩下的空间」来定，若预估仍偏大则逐次减半，确保压缩后明显落回阈值以下；如果只是最后一步的工具返回把上下文顶过阈值，回合中压缩会多等一步再切；一次压缩完成后，下次压缩会等上下文重新增长后再触发（除非能释放出不少于上次的空间）。
 - 结构化状态摘要：为 `/compact`、自动压缩和 `/tree` 分支摘要注入状态保真约束，要求区分已验证事实与未验证猜测、保留修改的验证状态、记录已排除的错误路径，并保留回溯指针。
+- **Codex 原生压缩（可选）**。仅支持直连 `openai-codex` 官方服务，不适用于 Magpie。Pi 始终保留标准文本摘要。启用 `nativeCompaction` 后，当前 Codex 主模型还会压缩完整上下文窗口，每次压缩多发一次请求，额外消耗额度，也可能增加耗时。加密压缩对象和校验状态随会话写入磁盘。后续请求兼容时直接使用新窗口，不再拼回旧窗口的尾部；不兼容或压缩结果失效时回退到 Pi 的文本摘要。
+  - 重启后可直接复用已有的加密记录。生成新记录则需要最近一次匹配的 Codex 请求，以复用过滤后的输入。刚 `/resume` 还没发起请求、指定了 `/compact` 自定义要求、上下文溢出恢复或禁用图片时，只做文本压缩。
+  - 如果 Codex 明确拒绝压缩记录，当前分支会记下失效状态。仅在还没有输出内容或执行工具时，扩展才会用文本摘要请求补试一次。
 
 ### 会话回溯与微压缩
 
@@ -121,7 +124,7 @@ pi install git+https://github.com/ThomasZB/pi-config.git
 
 ### 轻量模型
 
-用 `/fast-model` 设置 `settings.json` 中的 `fastModel`。压缩、`/tree` 分支摘要、`scout` 探索、智能微压缩和 Auto Mode 命令审核都可以使用这个默认模型。
+用 `/fast-model` 设置 `settings.json` 中的 `fastModel`。压缩、`/tree` 分支摘要、`scout` 探索、智能微压缩和 Auto Mode 命令审核都可以使用这个默认模型。压缩时，轻量模型和摘要模型设置只影响 Pi 的文本摘要，不影响 Codex 原生压缩请求。
 
 - 通过 `compaction.model` 和 `compaction.thinkingLevel` 单独配置压缩和分支摘要的模型及思考等级。
 - 通过 `subagent.models.scout` 单独指定探索模型。`scout` 默认请求关闭思考。智能微压缩遇到无法关闭思考的模型时，会选择最低可用档位。
@@ -199,6 +202,7 @@ pi install git+https://github.com/ThomasZB/pi-config.git
 - `defaultTools` 添加 `["+grep", "+find", "+ls", "+codemode"]`。
 - `fastModel` 指定[辅助任务的默认轻量模型](#轻量模型)。
 - `autoCompact` 支持百分比或 token 数量。示例推荐 `"80%"`。未设置时沿用 Pi 原生压缩配置。设为 `"auto"` 可恢复原生阈值，设为 `"off"` 可关闭按阈值自动压缩。
+- 设置 `"nativeCompaction": true` 可启用 [Codex 原生压缩](#自适应压缩)（默认 `false`）。项目配置 `.pi/settings.json` 优先于全局配置 `~/.pi/agent/settings.json`。关闭后不会删除已有的会话记录。
 - `subagent.scout` 默认为 `{ "timeoutSeconds": 600, "idleTimeoutSeconds": 120, "maxTurns": 50 }`。
 - `web`：`{ "deepseekApiKeyEnv": "DEEPSEEK_API_KEY" }`（可选配置 `tavilyApiKeyEnv` / `TAVILY_API_KEY`）。
 - `microCompaction`：`enabled`（默认 `false`）控制是否自动折叠，其余键控制 `smartSelection`、`deduplicateReads`、`cacheTtlMinutes`、`keepRecentToolSteps`、`minToolResultChars` 以及缓存 ROI 参数。

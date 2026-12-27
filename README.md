@@ -165,6 +165,18 @@ tool schemas or system-prompt rules to the main conversation:
   auto-compaction, and `/tree` branch summaries: separating verified facts from hypotheses,
   recording verification status of edits, preserving ruled-out approaches, and keeping recall
   pointers.
+- **Optional Codex native compaction.** This requires a direct connection to the official
+  `openai-codex` service and does not work through Magpie. Pi always keeps its standard text
+  summary. With `nativeCompaction` enabled, the current Codex main model also compacts the full
+  context window. Each compaction costs one extra request against your quota and may take longer.
+  The session file stores the encrypted compaction object and its validation state. Compatible
+  requests use the new window without appending the old tail. If the result is incompatible or
+  no longer valid, requests fall back to Pi's text summary.
+  Creation requires a recent matching Codex request to reuse the filtered input. A custom
+  `/compact` focus, overflow recovery, blocked images, or no matching request (for example,
+  immediately after `/resume`) uses text compaction only. Existing checkpoints can still be
+  replayed after a restart. If Codex explicitly rejects one before returning any content,
+  the extension marks it invalid on that branch and requests one retry with the text summary.
 
 ### Session recall and micro-compaction
 
@@ -207,6 +219,7 @@ and `/memory [edit|edit-global]`.
 
 Use `/fast-model` to set `fastModel` in `settings.json`. It provides a shared default for
 compaction, `/tree` branch summaries, `scout`, smart micro-compaction, and Auto Mode command review.
+For compaction, these settings affect only Pi's text summary, not the native Codex request.
 
 - Set `compaction.model` and `compaction.thinkingLevel` for compaction and branch summaries.
 - Set `subagent.models.scout` to select a separate exploration model. By default, Scout asks the model
@@ -308,6 +321,9 @@ With `pi install` or an existing configuration, check these values in your own `
 - `autoCompact` accepts percentages or token counts. The example recommends `"80%"`. If omitted,
   Pi's native compaction settings apply. Use `"auto"` for the native threshold or `"off"` to
   disable automatic threshold compaction.
+- Set `"nativeCompaction": true` to enable [Codex native compaction](#adaptive-compaction)
+  (default `false`). Project `.pi/settings.json` overrides global `~/.pi/agent/settings.json`.
+  Turning it off leaves existing session records intact.
 - `subagent.scout` defaults to `{ "timeoutSeconds": 600, "idleTimeoutSeconds": 120, "maxTurns": 50 }`.
 - `web`: `{ "deepseekApiKeyEnv": "DEEPSEEK_API_KEY" }` (optional `tavilyApiKeyEnv` / `TAVILY_API_KEY`).
 - `microCompaction`: `enabled` (default `false`) turns on automatic folding. The other keys control `smartSelection`, `deduplicateReads`, `cacheTtlMinutes`,
