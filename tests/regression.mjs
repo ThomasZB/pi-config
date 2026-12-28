@@ -1,5 +1,5 @@
 import test from "node:test";
-import { AssistantMessageComponent, createReadTool, getMarkdownTheme, ToolExecutionComponent } from "@earendil-works/pi-coding-agent";
+import { AssistantMessageComponent, CompactionSummaryMessageComponent, createReadTool, getMarkdownTheme, InteractiveMode, ToolExecutionComponent } from "@earendil-works/pi-coding-agent";
 import { Container, Markdown, ScrollView, visibleWidth } from "@earendil-works/pi-tui";
 import { stripVTControlCharacters } from "node:util";
 import assert from "node:assert/strict";
@@ -105,6 +105,36 @@ test("read deduplication follows Pi's handling of @ and spaces in file names", a
 		const sameFile = result.content[0].text === resolve(ctx.cwd, "types/a.ts");
 		assert.equal(Boolean((await read(path))?.details.deduplicatedFromSeq), sameFile, path);
 	}
+});
+
+test("native compaction never deduplicates a read or recall against the text-only fallback tail", async () => {
+	const { hooks, tool } = register(sessionRecall);
+	const args = { action: "read", seq: 1 };
+	const content = [{ type: "text", text: "original file contents\n".repeat(60) }];
+	const branch = [
+		{ id: "u", type: "message", message: { role: "user", content: "original question" } },
+		{ id: "a", type: "message", message: { role: "assistant", content: [
+			{ type: "toolCall", id: "file", name: "read", arguments: { path: "a.ts" } },
+			{ type: "toolCall", id: "recall", name: "session_recall", arguments: args },
+		] } },
+		...["read", "session_recall"].map((toolName, i) => ({ id: "r" + i, type: "message",
+			message: { role: "toolResult", toolCallId: i ? "recall" : "file", toolName, content } })),
+		{ id: "c", type: "compaction", firstKeptEntryId: "a", summary: "summary", details: { nativeCompaction: { provider: "demo", model: "source" } } },
+	];
+	const ctx = { cwd: process.cwd(), model: { provider: "demo", id: "source" }, sessionManager: { getBranch: () => branch, getSessionId: () => "native", getSessionFile: noop } };
+	const read = () => hooks.tool_result({ toolName: "read", toolCallId: "new", input: { path: "a.ts" }, content }, ctx);
+	const recall = params => tool.execute("new", params, undefined, undefined, ctx);
+	assert.equal(await read(), undefined);
+	assert.match((await recall(args)).content[0].text, /original question/);
+	assert.match((await recall({ action: "search", scope: "compacted", query: "original file" })).content[0].text, /toolResult.*read/);
+	ctx.model.id = "other";
+	assert.ok((await read()).details.deduplicatedFromSeq);
+	ctx.model.id = "source";
+	assert.equal(await read(), undefined);
+	branch.push({ type: "custom", customType: "native_compaction_rejected", data: "c" });
+	assert.ok((await read()).details.deduplicatedFromSeq);
+	assert.ok((await recall(args)).details.deduplicated);
+	assert.match((await recall({ ...args, max_chars: 12000 })).content[0].text, /original question/);
 });
 
 test("fork restores tracked files to the message it starts from and saves what it overwrites", async t => {
@@ -579,6 +609,52 @@ test("switching Graphite themes recolors file previews and narrow Markdown witho
 	}
 });
 
+test("compaction cards distinguish generation, confirmed replay and fallback across history rebuilds", async () => {
+	register(prettyUI);
+	const branch = [
+		{ id: "old", type: "compaction" },
+		{ id: "text", type: "compaction", details: { textSummaryReason: "noRequest" } },
+		{ id: "native", type: "compaction", details: { nativeCompaction: { item: { encrypted_content: "secret" } } } },
+	];
+	const im = Object.assign(Object.create(InteractiveMode.prototype), {
+		chatContainer: new Container(), renderSessionEntries: noop, isInitialized: true,
+		footer: { invalidate: noop }, programStatus: { handleEvent: noop }, ui: { requestRender: noop },
+		entriesRenderedByBoundaryCompaction: new Set(), addCustomEntryToChat: noop,
+	});
+	Object.defineProperty(im, "sessionManager", { value: { getBranch: () => branch } });
+	const st = globalThis[Symbol.for("pretty-ui:globalState")];
+	const previous = { ...st };
+	try {
+		im.rebuildChatFromMessages();
+		function card(messageId, width = 100, expanded = false) {
+			const component = Object.assign(Object.create(CompactionSummaryMessageComponent.prototype), {
+				messageId, outputPad: 1, expanded, message: { tokensBefore: 12345, summary: "portable text" },
+			});
+			const lines = component.render(width);
+			assert.ok(lines.every(line => visibleWidth(line) <= width));
+			const text = lines.map(stripVTControlCharacters).join("\n");
+			assert.doesNotMatch(text, /secret/);
+			return text;
+		}
+		assert.match(card("old"), /文本摘要.*12,345/);
+		assert.match(card("text"), /缺少近期请求.*先对话一轮/);
+		assert.match(card("native"), /原生压缩 · 已生成/);
+		assert.match(card(undefined), /原生压缩 · 已生成/);
+		for (const width of [24, 36, 60]) card("text", width);
+		for (const [customType, expected] of [["native_compaction_reused", /原生压缩 · 已复用/], ["native_compaction_rejected", /文本摘要 · 原生记录被拒绝/]]) {
+			branch.push({ type: "custom", customType, data: "native" });
+			await im.handleEvent({ type: "entry_appended", entry: branch.at(-1) });
+			assert.match(card("native"), expected);
+			im.rebuildChatFromMessages();
+			assert.match(card("native"), expected);
+			assert.match(card("native", 36, true), /portable text/);
+			assert.match(card("text"), /缺少近期请求/);
+		}
+	} finally {
+		Object.assign(st, previous);
+	}
+});
+
 function mockTool(toolName, args, result) {
 	return Object.assign(Object.create(ToolExecutionComponent.prototype), {
 		toolName, args, isPartial: !result, result, outputPad: 2, ui: { requestRender: noop },
@@ -954,6 +1030,28 @@ test("background delivers a burst once alongside the current turn's other entrie
 	assert.deepEqual(batch.entries.slice(1).map(e => e.details.id), Array.from({ length: 16 }, (_, i) => i + 1));
 	assert.equal(hooks.turn_end(event, ctx), undefined);
 	assert.equal(messages.length, 0);
+});
+
+test("background results arriving during manual compaction wake once after success or failure", async t => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	for (const event of ["session_compact", "session_compact_failed"]) {
+		let idle = false;
+		const { tool, hooks, messages } = register(background);
+		const ctx = { mode: "rpc", isIdle: () => idle, tools: [{ name: "bash" }],
+			async executeTool() { return { result: { content: [] } }; } };
+		await tool.execute("id", { command: "done" }, undefined, undefined, ctx);
+		await new Promise(resolve => setImmediate(resolve));
+		t.mock.timers.tick(500);
+		assert.equal(messages.length, 0);
+		hooks[event]({}, ctx);
+		idle = true;
+		t.mock.timers.tick(500);
+		assert.equal(messages.length, 1);
+		assert.equal(messages[0].opts.triggerTurn, true);
+		hooks.agent_settled({ aborted: false }, ctx);
+		t.mock.timers.tick(500);
+		assert.equal(messages.length, 1);
+	}
 });
 
 test("background drops pending wakeups on session change", async t => {

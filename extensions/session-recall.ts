@@ -55,6 +55,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
+import { activeStart, CUSTOM_MICROCOMPACT_TYPE, pinnedEdits, type PinnedMicroEdit, type PersistedMicroCompactData } from "./compaction/recall.ts";
 
 interface IndexedEntry {
 	/** 1-based sequence number within the session branch */
@@ -63,7 +64,7 @@ interface IndexedEntry {
 	type: string;
 	role: string;
 	timestamp: string;
-	/** Whether this entry was compacted away (before `firstKeptEntryId`) */
+	/** Whether this entry belongs to the compacted part of the conversation. */
 	compacted: boolean;
 	/** Tool name if assistant toolCall or toolResult */
 	toolName?: string;
@@ -149,19 +150,6 @@ export interface MicroCompactionConfig {
 	model?: string;
 }
 
-interface PinnedMicroEdit {
-	entryId: string;
-	toolCallId: string;
-	toolName: string;
-	seq: number;
-	savedChars: number;
-	replacementText: string;
-}
-
-interface PersistedMicroCompactData {
-	edits: PinnedMicroEdit[];
-}
-
 const DEFAULT_MC_CONFIG: MicroCompactionConfig = {
 	enabled: false,
 	cacheTtlMinutes: 6,
@@ -176,7 +164,6 @@ const DEFAULT_MC_CONFIG: MicroCompactionConfig = {
 	minNetGainTokens: 1200,
 };
 
-const CUSTOM_MICROCOMPACT_TYPE = "session_recall_microcompact";
 const MAX_READ_CHARS_DEFAULT = 8000;
 const MAX_READ_CHARS_LIMIT = 24000;
 const HEAD_KEEP_LINES = 10;
@@ -188,7 +175,7 @@ const SMART_JUDGE_TIMEOUT_MS = 10000;
 const ESTIMATED_IMAGE_TOKENS = 2000;
 
 /**
- * Memoized system prompt sections keyed by `${sessionId}:${latestCompactionId ?? "none"}`.
+ * Memoized by session, compaction and the visible boundary (native or text).
  * Guarantees they are 100% byte-for-byte identical across turns so prefix cache never invalidates.
  */
 const promptSectionsCache = new Map<
@@ -465,45 +452,20 @@ function ensureHydratedFromBranch(branch: SessionEntry[], sessionId: string): vo
 	hydratedSessionKey = key;
 	pinnedEditsByCallId.clear();
 
-	let startIdx = 0;
-	for (let i = 0; i < branch.length; i++) {
-		const e = branch[i]!;
-		if (e.type === "compaction") {
-			startIdx = i + 1;
-			const firstKeptId = (e as any).firstKeptEntryId;
-			if (firstKeptId) {
-				const found = branch.findIndex((b, idx) => idx <= i && b.id === firstKeptId);
-				if (found >= 0) startIdx = found;
-			}
-		}
-	}
-
-	for (let i = startIdx; i < branch.length; i++) {
-		const e = branch[i]!;
-		if (e.type === "custom" && (e as any).customType === CUSTOM_MICROCOMPACT_TYPE) {
-			const data = (e as any).data as PersistedMicroCompactData | undefined;
-			if (data && Array.isArray(data.edits)) {
-				for (const edit of data.edits) {
-					if (edit && typeof edit.toolCallId === "string" && typeof edit.replacementText === "string") {
-						pinnedEditsByCallId.set(edit.toolCallId, edit);
-					}
-				}
-			}
-		}
-	}
+	pinnedEdits(branch, pinnedEditsByCallId);
 }
 
 function indexBranchEntries(
 	branch: SessionEntry[],
 	sessionId: string,
 	sessionFile?: string,
+	model?: ExtensionContext["model"],
 ): ParsedBranchInfo {
 	ensureHydratedFromBranch(branch, sessionId);
 
 	let latestCompactionIdx = -1;
 	let latestCompactionId: string | undefined;
 	let compactionCount = 0;
-	let firstKeptEntryId: string | undefined;
 	const microCompactedIds = new Set<string>();
 
 	for (const edit of pinnedEditsByCallId.values()) {
@@ -516,24 +478,12 @@ function indexBranchEntries(
 			latestCompactionIdx = i;
 			latestCompactionId = e.id;
 			compactionCount++;
-			firstKeptEntryId = (e as any).firstKeptEntryId;
 		} else if (e.type === "context_edit" && typeof (e as any).targetId === "string") {
 			microCompactedIds.add((e as any).targetId);
 		}
 	}
 
-	let compactedBoundaryIdx = -1;
-	if (latestCompactionIdx >= 0) {
-		compactedBoundaryIdx = latestCompactionIdx;
-		if (firstKeptEntryId) {
-			const foundIdx = branch.findIndex(
-				(e, idx) => idx <= latestCompactionIdx && e.id === firstKeptEntryId,
-			);
-			if (foundIdx >= 0) {
-				compactedBoundaryIdx = foundIdx;
-			}
-		}
-	}
+	const compactedBoundaryIdx = latestCompactionIdx >= 0 ? Math.min(activeStart(branch, model), latestCompactionIdx) : -1;
 
 	const entries: IndexedEntry[] = [];
 	let seq = 0;
@@ -593,7 +543,7 @@ function indexBranchEntries(
 function getCurrentSessionBranchInfo(ctx: ExtensionContext): ParsedBranchInfo {
 	const sm = ctx.sessionManager;
 	const branch = sm.getBranch();
-	return indexBranchEntries(branch, sm.getSessionId(), sm.getSessionFile());
+	return indexBranchEntries(branch, sm.getSessionId(), sm.getSessionFile(), ctx.model);
 }
 
 /**
@@ -694,22 +644,6 @@ function normalizeReadPath(rawPath: unknown, cwd: string): string | undefined {
 	return filename ? path.resolve(cwd, filename) : undefined;
 }
 
-function getActiveStartIndex(branch: SessionEntry[]): number {
-	let startIdx = 0;
-	for (let i = 0; i < branch.length; i++) {
-		const e = branch[i]!;
-		if (e.type === "compaction") {
-			startIdx = i + 1;
-			const firstKeptId = (e as any).firstKeptEntryId;
-			if (firstKeptId) {
-				const found = branch.findIndex((b, idx) => idx <= i && b.id === firstKeptId);
-				if (found >= 0) startIdx = found;
-			}
-		}
-	}
-	return startIdx;
-}
-
 function extractToolCallMetaMap(
 	branch: SessionEntry[],
 	startIdx: number,
@@ -803,7 +737,7 @@ function findIdenticalActiveRead(
 		seqById.set(item.id, item.seq);
 	}
 
-	const startIdx = getActiveStartIndex(branch);
+	const startIdx = activeStart(branch, ctx.model);
 	const metaMap = extractToolCallMetaMap(branch, startIdx, ctx.cwd);
 
 	for (let i = startIdx; i < branch.length; i++) {
@@ -1287,7 +1221,7 @@ async function evaluateAndStageMicroCompaction(
 		seqById.set(item.id, item.seq);
 	}
 
-	const startIdx = getActiveStartIndex(branch);
+	const startIdx = activeStart(branch, ctx.model);
 	const toolMetaMap = extractToolCallMetaMap(branch, startIdx, ctx.cwd);
 
 	// Find latest completed assistant step (defines the server-side cached prefix boundary)
@@ -1863,6 +1797,7 @@ function buildRecallSignature(params: Record<string, unknown>): string {
 		end_seq: params.end_seq ?? "",
 		entry_id: params.entry_id ?? "",
 		offset: params.offset ?? 0,
+		max_chars: params.max_chars ?? MAX_READ_CHARS_DEFAULT,
 	});
 }
 
@@ -1872,18 +1807,7 @@ function hasIdenticalRecallInActiveBranch(
 	targetSig: string,
 ): boolean {
 	const branch = ctx.sessionManager.getBranch();
-	let startIdx = 0;
-	for (let i = 0; i < branch.length; i++) {
-		const e = branch[i]!;
-		if (e.type === "compaction") {
-			startIdx = i + 1;
-			const firstKeptId = (e as any).firstKeptEntryId;
-			if (firstKeptId) {
-				const found = branch.findIndex((b, idx) => idx <= i && b.id === firstKeptId);
-				if (found >= 0) startIdx = found;
-			}
-		}
-	}
+	const startIdx = activeStart(branch, ctx.model);
 
 	const matchingCallIds = new Set<string>();
 	for (let i = startIdx; i < branch.length; i++) {
@@ -2447,9 +2371,8 @@ export default function sessionRecallExtension(pi: ExtensionAPI): void {
 	//    Adds memoized `compacted_history_recall` and `project_session_continuity` sections. Sections, not a returned
 	//    `systemPrompt`: that replaces the whole prompt, so any later change re-sends it and drops earlier reasoning.
 	pi.on("before_agent_start", async (event, ctx) => {
-		// 100% static per sessionId + compactionId
 		const currentInfo = getCurrentSessionBranchInfo(ctx);
-		const cacheKey = `${currentInfo.sessionId}:${currentInfo.latestCompactionId ?? "none"}`;
+		const cacheKey = `${currentInfo.sessionId}:${currentInfo.latestCompactionId ?? "none"}:${currentInfo.firstKeptSeq ?? 0}`;
 
 		let sections = promptSectionsCache.get(cacheKey);
 		if (sections === undefined) {

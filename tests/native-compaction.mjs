@@ -12,6 +12,7 @@ import { openaiCodexProvider } from "@earendil-works/pi-ai/providers/openai-code
 import { convertToLlm, SessionManager } from "@earendil-works/pi-coding-agent";
 import { installNativeCompaction } from "./extensions/compaction/native.ts";
 import research from "./extensions/research.ts";
+import sessionRecall from "./extensions/session-recall.ts";
 
 delete process.env.PI_CONFIG_SUBAGENT;
 const [model, otherModel] = openaiCodexProvider().getModels();
@@ -41,6 +42,7 @@ function fixture(t, nativeOutput = n => [checkpoint(n)]) {
 		const payload = JSON.parse(headers.get("content-encoding") === "zstd" ? zstdDecompressSync(body) : body);
 		requests.push({ url, headers, payload });
 		const output = payload.input.at(-1)?.type === trigger.type ? nativeOutput(++count) : [];
+		if (output instanceof Response) return output;
 		const events = output.map(item => ({ type: "response.output_item.done", output_index: 0, item }));
 		const usage = { input_tokens: 20, output_tokens: 3, total_tokens: 23 };
 		events.push({ type: "response.completed", response: { id: "resp_test", status: "completed", usage, output } });
@@ -69,10 +71,11 @@ function fixture(t, nativeOutput = n => [checkpoint(n)]) {
 }
 
 function client(sm, requests, { selected = model, routed = selected, authBase, compactBase, id = account, enabled = true, researchFirst = false, reasoning } = {}) {
-	const hooks = {}, notes = {};
+	const hooks = {}, notes = {}, warnings = [];
 	const apiKey = token(id);
 	const ctx = {
 		cwd: sm.getCwd(), sessionManager: sm, model: selected,
+		hasUI: true, ui: { notify: message => warnings.push(message) },
 		modelRegistry: {
 			getApiKeyAndHeaders: async () => ({ ok: true, apiKey, baseUrl: authBase }),
 			streamSimple: (target, context, options) => {
@@ -83,7 +86,7 @@ function client(sm, requests, { selected = model, routed = selected, authBase, c
 	};
 	const enhance = installNativeCompaction({
 		on: (name, fn) => { hooks[name] = fn; }, getThinkingLevel: () => "off",
-	}, () => enabled);
+	}, typeof enabled === "function" ? enabled : () => enabled);
 	research({ on: (name, fn) => { notes[name] = fn; }, registerTool() {} });
 	hooks.session_start?.({}, ctx);
 
@@ -114,7 +117,8 @@ function client(sm, requests, { selected = model, routed = selected, authBase, c
 		assert.equal(result.stopReason, "stop", result.errorMessage);
 		return requests.at(-1).payload.input;
 	}
-	return { compact, request, enhance: (baseline, signal) => enhance(ctx, sm.getBranch(), baseline, signal) };
+	return { compact, request, ctx, hooks, warnings, status: () => enhance.status(ctx), reset: () => enhance.reset(ctx),
+		enhance: (baseline, signal) => enhance(ctx, sm.getBranch(), baseline, signal) };
 }
 
 test("Codex compacts the entire rendered window; replay keeps the user's words, research and new input, not the covered tool tail", async t => {
@@ -158,13 +162,42 @@ test("recompaction chains checkpoints; resume, fork and sibling branches select 
 	assert.deepEqual(await client(resumed, requests).request(), expected);
 	const fork = SessionManager.open(resumed.createBranchedSession(resumed.getLeafId()), dir);
 	const branch = client(fork, requests);
+	const widgets = [];
+	branch.ctx.mode = "tui";
+	branch.ctx.ui.setWidget = (_, lines) => widgets.push(lines?.join(""));
+	branch.ctx.ui.theme = { fg: (_, s) => s };
 	assert.deepEqual(await branch.request(), expected);
 	fork.branch(first);
+	branch.hooks.session_tree({}, branch.ctx);
+	assert.match(widgets.at(-1), /下轮尝试复用/);
 	fork.appendMessage(user("sibling"));
 	assert.deepEqual(await branch.request(), [developer, ...covered, checkpoint(1), wireUser("sibling")]);
 	fork.branch(prefix);
+	branch.hooks.session_tree({}, branch.ctx);
+	assert.equal(widgets.at(-1), undefined);
 	fork.appendMessage(user("before either"));
 	assert.deepEqual(await branch.request(), [developer, wireUser("old prefix"), wireUser("before either")]);
+});
+
+test("persisted recall folds still allow native replay, but unrelated context edits fall back once", async t => {
+	const { sm, requests, baseline } = fixture(t);
+	const tool = sm.getBranch().find(e => e.message?.role === "toolResult");
+	sm.appendCustomEntry("session_recall_microcompact", { edits: [{
+		entryId: tool.id, toolCallId: tool.message.toolCallId, replacementText: "[Micro-compacted toolResult ...]",
+	}] });
+	const recall = {};
+	sessionRecall({ on: (event, handler) => { recall[event] = handler; }, registerCommand() {}, registerTool() {} });
+	const pi = client(sm, requests);
+	await pi.compact(baseline);
+	await recall.session_start({}, pi.ctx);
+	const { messages } = await recall.context({ messages: sm.buildSessionContext().messages }, pi.ctx);
+	const folded = messages.find(m => m.role === "toolResult");
+	assert.match(folded.content[0].text, /Micro-compacted/);
+	assert.ok(pi.hooks.context_with_system({ messages }, pi.ctx));
+	folded.content = [text("another extension edited this")];
+	for (let i = 0; i < 2; i++) assert.equal(pi.hooks.context_with_system({ messages }, pi.ctx), undefined);
+	assert.equal(pi.warnings.length, 1);
+	assert.match(await pi.status(), /本轮使用文本摘要/);
 });
 
 test("the last effort update within the compacted tool tail survives replay", async t => {
@@ -180,13 +213,17 @@ test("the last effort update within the compacted tool tail survives replay", as
 test("a missing or ambiguous checkpoint never replaces the text result", async t => {
 	const { sm, requests, baseline } = fixture(t, n => n === 1 ? [] : [checkpoint(1), checkpoint(2)]);
 	const pi = client(sm, requests);
-	assert.equal(await pi.enhance(baseline), baseline); // No recent request after /resume.
+	const resumed = await pi.enhance(baseline);
+	assert.equal(resumed.summary, baseline.summary);
+	assert.deepEqual(resumed.details, { ...baseline.details, textSummaryReason: "noRequest" });
+	assert.equal(requests.length, 0);
 	for (let i = 0; i < 2; i++) {
 		await pi.request();
 		const result = await pi.enhance(baseline);
 		assert.equal(result.summary, baseline.summary);
-		assert.deepEqual(result.details, baseline.details);
+		assert.deepEqual(result.details, { ...baseline.details, textSummaryReason: "failed" });
 		assert.equal(result.usage.totalTokens, baseline.usage.totalTokens + 23);
+		assert.match(await pi.status(), /临时回退/);
 	}
 });
 
@@ -339,12 +376,123 @@ test("a local magpie gateway replays Codex's own item, and its plain summary nev
 	const selected = { ...gatewayModel };
 	const summarized = client(plain.sm, plain.requests, { selected });
 	await summarized.request();
-	assert.deepEqual((await summarized.enhance(plain.baseline)).details, plain.baseline.details);
+	assert.deepEqual((await summarized.enhance(plain.baseline)).details, { ...plain.baseline.details, textSummaryReason: "gatewaySummary" });
+	assert.match(summarized.warnings[0], /magpie provider set codex compaction=native/);
 	await summarized.request();
 	const before = plain.requests.length;
-	assert.equal(await summarized.enhance(plain.baseline), plain.baseline); // Asked once, not at every compaction.
+	assert.equal((await summarized.enhance(plain.baseline)).details.textSummaryReason, "gatewaySummary");
 	assert.equal(plain.requests.length, before);
 	selected.baseUrl = "http://127.0.0.1:3436/v1";
 	await summarized.compact(plain.baseline);
 	assert.deepEqual(plain.sm.getLeafEntry().details.nativeCompaction.item, checkpoint(2));
+});
+
+const nested = { ...gatewayModel, id: `lab-edge_2/codex/${model.id}` };
+
+test("nested Codex routes require one Magpie provider on loopback and validate a real reply", async t => {
+	const { sm, requests, baseline } = fixture(t);
+	const pi = client(sm, requests, { selected: nested, enabled: "auto" });
+	assert.match(await pi.status(), /原生压缩待验证/);
+	assert.equal(requests.length, 0);
+	await pi.compact(baseline);
+	assert.match(await pi.status(), /已生成.*待复用/);
+	assert.match(await client(sm, requests, { selected: nested }).status(), /待复用/);
+	const reply = { role: "assistant", provider: nested.provider, api: nested.api, model: nested.id, stopReason: "stop", content: [text("ok")] };
+	for (const change of [{ content: [] }, { stopReason: "error" }, { stopReason: "aborted" }, { model: "other" }, {}]) {
+		assert.deepEqual((await pi.request()).slice(1), [...covered, checkpoint(1)]);
+		assert.match(await pi.status(), /待复用/);
+		const draft = pi.hooks.turn_end({ entries: [], message: { ...reply, ...change }, outcome: "completed" }, pi.ctx);
+		for (const e of draft?.entries ?? []) sm.appendCustomEntry(e.customType, e.data);
+	}
+	assert.match(await pi.status(), /原生记录已复用/);
+	for (const change of [{ provider: "other" }, { id: `another/${nested.id}` }, { id: "lab/codex/" }, { baseUrl: "https://example.invalid/v1" }]) {
+		assert.match(await client(sm, requests, { selected: { ...nested, ...change } }).status(), /使用文本摘要/);
+	}
+	await assertTextFallback(client(sm, requests, { selected: gatewayModel }));
+	pi.hooks.session_start({}, pi.ctx);
+	assert.match(await pi.status(), /此前已复用.*重新验证/);
+});
+
+test("prefer opts a single Responses model into HTTPS or loopback and binds replay to its effective account and destination", async t => {
+	const { sm, requests, baseline } = fixture(t);
+	const selected = { ...gatewayModel, provider: "custom", id: "my-model", baseUrl: "https://example.invalid/v1" };
+	let setting = true;
+	const enabled = (cwd, route) => {
+		assert.equal(cwd, sm.getCwd());
+		assert.equal(route, selected);
+		return setting;
+	};
+	const pi = client(sm, requests, { selected, enabled });
+	assert.match(await pi.status(), /使用文本摘要/);
+	setting = "prefer";
+	await pi.compact(baseline);
+	assert.equal(requests.at(-1).url, `${selected.baseUrl}/responses`);
+	assert.equal(requests.at(-1).payload.store, false);
+	assert.deepEqual((await pi.request()).slice(1), [...covered, checkpoint(1)]);
+	setting = "off";
+	assert.match(await pi.status(), /关闭/);
+	await assertTextFallback(pi);
+	for (const change of [{ id: "other-account" }, { authBase: "https://other.invalid/v1" }, { authBase: "http://[::1]:7890/v1" }]) {
+		const alt = client(sm, requests, { selected, enabled: "prefer", ...change });
+		assert.match(await alt.status(), /账号或网关已变化.*文本摘要/);
+		await assertTextFallback(alt);
+	}
+	for (const baseUrl of ["http://example.invalid/v1", "http://localhost@example.invalid/v1", "https://user@example.invalid/v1", "invalid"]) {
+		assert.match(await client(sm, requests, { selected: { ...selected, baseUrl }, enabled: "prefer" }).status(), /使用文本摘要/);
+	}
+	const insecure = client(sm, requests, { selected, enabled: "prefer", authBase: "http://example.invalid/v1" });
+	await assertTextFallback(insecure);
+	assert.equal(await insecure.enhance(baseline), baseline);
+	const switched = client(sm, requests, { selected, enabled: "prefer", compactBase: "https://other.invalid/v1" });
+	await switched.request();
+	const before = requests.length;
+	await switched.enhance(baseline);
+	assert.equal(requests.length, before);
+	assert.match(await switched.status(), /临时回退/);
+});
+
+test("an explicit unsupported trigger pauses attempts, a transient failure does not", async t => {
+	const { sm, requests, baseline } = fixture(t, n => Response.json({
+		error: { message: n === 1 ? "Temporary failure" : "Unknown item type: compaction_trigger" },
+	}, { status: n === 1 ? 503 : 400 }));
+	const pi = client(sm, requests, { selected: nested });
+	for (const [extra, reason] of [[1, /临时回退/], [1, /不支持原生压缩/], [0, /不支持原生压缩/]]) {
+		await pi.request();
+		const before = requests.length;
+		assert.equal((await pi.enhance(baseline)).details.nativeCompaction, undefined);
+		assert.equal(requests.length, before + extra);
+		assert.match(await pi.status(), reason);
+	}
+});
+
+test("Magpie summary suppression follows session, full model and effective endpoint, with an explicit reset", async t => {
+	const { sm, requests, baseline } = fixture(t, n => [{ ...checkpoint(n), encrypted_content: "magpie1:c3VtbWFyeQ==" }]);
+	const selected = { ...nested };
+	const pi = client(sm, requests, { selected });
+	async function attempt(expected) {
+		await pi.request();
+		const before = requests.length;
+		assert.equal((await pi.enhance(baseline)).details.nativeCompaction, undefined);
+		assert.equal(requests.length, before + expected);
+	}
+	await attempt(1);
+	assert.match(await pi.status(), /magpie provider set lab-edge_2 compaction=native/);
+	await attempt(0);
+	assert.equal(pi.warnings.length, 1);
+	selected.id = gatewayModel.id;
+	assert.match(await pi.status(), /原生压缩待验证/);
+	await attempt(1);
+	selected.id = nested.id;
+	await attempt(0);
+	await pi.reset();
+	assert.match(await pi.status(), /原生压缩待验证/);
+	selected.id = gatewayModel.id;
+	await attempt(0);
+	selected.id = nested.id;
+	await attempt(1);
+	pi.hooks.session_start({}, pi.ctx);
+	await attempt(1);
+	selected.id = `lab;touch BAD/codex/${model.id}`;
+	await attempt(1);
+	assert.doesNotMatch(pi.warnings.at(-1), /touch|BAD|magpie provider set/);
 });

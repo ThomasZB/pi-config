@@ -183,8 +183,8 @@ export default function background(pi: ExtensionAPI) {
 		return batch;
 	}
 
-	function wakeIfIdle(ctx: ExtensionContext) {
-		if (wakeTimer || !ctx.isIdle() || (!completed.length && (held || !Array.from(jobs.values()).some(job => job.ready)))) return;
+	function wakeIfIdle(ctx: ExtensionContext, afterCompaction = false) {
+		if (wakeTimer || (!afterCompaction && !ctx.isIdle()) || (!completed.length && (held || !Array.from(jobs.values()).some(job => job.ready)))) return;
 		wakeTimer = setTimeout(() => {
 			wakeTimer = undefined;
 			if (!ctx.isIdle()) return;
@@ -201,6 +201,9 @@ export default function background(pi: ExtensionAPI) {
 		// Pi reuses the next tool-loop request for all results from this turn.
 		return { entries: [...event.entries, ...batch], continue: true };
 	});
+	// Pi is still busy during session_compact. Check for idle in the batched callback.
+	pi.on("session_compact", (_, ctx) => wakeIfIdle(ctx, true));
+	pi.on("session_compact_failed", (_, ctx) => wakeIfIdle(ctx, true));
 	pi.on("session_shutdown", (_, ctx) => cancel(ctx));
 	pi.on("session_tree", (_, ctx) => {
 		// Keep the jobs this branch started: it is still told that their results will arrive.

@@ -99,13 +99,17 @@ pi install git+https://github.com/ThomasZB/pi-config.git
 
 `extensions/compaction-model.ts` 负责自动压缩触发策略与摘要质量控制，不向主对话注入任何额外的工具定义或系统提示词规则：
 
+- **压缩设置**。输入 `/autocompact` 打开全局设置，`/autocompact -p` 打开项目设置。可调整触发阈值、当前模型的压缩方式、文本摘要模型（`compaction.model`），也可立即压缩。手动 `/compact` 共用压缩方式和摘要模型。关闭自动压缩后仍可手动压缩。通过 `/autocompact status` 查看实际生效的设置，区分待验证、已生成和已复用。打开面板不会发送模型探测请求。
 - 百分比优先阈值：`/autocompact` 支持按百分比配置（如 `80%`），会随当前激活模型的 `contextWindow` 自动缩放（200K 模型在 160K 触发，1M 模型在 800K 触发）。若使用固定 token 数（如 `160k`），也会自动限制不超过当前窗口的 80%，避免切到小窗口模型时来不及压缩。
 - 回合边界触发：在 `turn_end` 边界通过 `CompactionEntryDraft` 触发压缩（并以 `agent_settled` 兜底），不会在多步工具循环执行到一半时强行中断。同时拦截 `session_before_compact`，让 `/autocompact off` 和自定义阈值即时生效。
 - 尾部保留与防抖：压缩时保留的近期对话长度会根据「阈值扣掉系统提示词、工具定义和摘要后剩下的空间」来定，若预估仍偏大则逐次减半，确保压缩后明显落回阈值以下；如果只是最后一步的工具返回把上下文顶过阈值，回合中压缩会多等一步再切；一次压缩完成后，下次压缩会等上下文重新增长后再触发（除非能释放出不少于上次的空间）。
 - 结构化状态摘要：为 `/compact`、自动压缩和 `/tree` 分支摘要注入状态保真约束，要求区分已验证事实与未验证猜测、保留修改的验证状态、记录已排除的错误路径，并保留回溯指针。
-- **Codex 原生压缩（默认开启）**。支持直连 `openai-codex`，也支持经本机 Magpie 使用，后者要先运行 `magpie provider set codex compaction=native`（Magpie 默认自己写摘要，扩展会弃用它，改用 Pi 的摘要）。Pi 始终保留标准文本摘要。启用 `nativeCompaction` 后，当前 Codex 主模型还会压缩完整上下文窗口，每次压缩多发一次请求，额外消耗额度，也可能增加耗时。加密压缩对象和校验状态随会话写入磁盘。后续请求兼容时直接使用新窗口，不再拼回旧窗口的尾部；不兼容或压缩结果失效时回退到 Pi 的文本摘要。
+- **Codex 原生压缩**。自动模式识别直连 `openai-codex`，以及本机 Magpie 的 `codex/<模型>` 和 `<提供商>/codex/<模型>`。每层 Magpie 都需开启原生转发。例如，本机通过名为 `office` 的远端网关访问 Codex，本机执行 `magpie provider set office compaction=native`，提供 Codex 的网关执行 `magpie provider set codex compaction=native`。如果 Magpie 返回自生成的摘要，插件会保留 Pi 摘要，本会话内暂停重试这条路由。修改网关后可重新选择压缩方式再试。
+  「上下文已压缩」卡片会显示「原生压缩 · 已生成」。后续请求成功使用该记录后，卡片更新为「原生压缩 · 已复用」。刚启动、恢复会话或执行 `/reload` 后直接压缩时，插件还没有当前请求，只能生成文本摘要。先正常对话一轮，再执行 `/compact` 即可尝试原生压缩。
+  重开会话、重载扩展、切换模型或跳转分支时，如果有原生记录，输入框上方会提示下一轮能否尝试复用。提示在对话开始时收起。切换到其他模型会使用文本摘要，切回原模型时会重新验证当前分支最近一次压缩的记录。历史卡片保留过去的复用结果，`/autocompact status` 显示当前模型的状态。
+  Pi 始终保留标准文本摘要。启用 `nativeCompaction` 后，当前 Codex 主模型还会压缩完整上下文窗口，每次压缩多发一次请求，额外消耗额度，也可能增加耗时。加密压缩对象和校验状态随会话写入磁盘。后续请求兼容时直接使用新窗口，不再拼回旧窗口的尾部；不兼容或压缩结果失效时回退到 Pi 的文本摘要。
   - 你自己发的消息会逐字留在新窗口里，因为加密对象只会转述。超过约 1000 token 的消息（多半是粘贴的日志）只留头尾，全部加起来不超过约 1.6 万 token，优先留新的，其余可用 `session_recall` 查到。
-  - 重启后可直接复用已有的加密记录。生成新记录则需要最近一次匹配的 Codex 请求，以复用过滤后的输入。刚 `/resume` 还没发起请求、指定了 `/compact` 自定义要求、上下文溢出恢复或禁用图片时，只做文本压缩。
+  - 直连 Codex 和自动识别的 Magpie 路由可在重启后复用已有的加密记录。手动开启的其他网关只在当前进程内复用，重启后回退到文本摘要。生成新记录则需要最近一次匹配的 Codex 请求，以复用过滤后的输入。刚 `/resume` 还没发起请求、指定了 `/compact` 自定义要求、上下文溢出恢复或禁用图片时，只做文本压缩。
   - 如果 Codex 明确拒绝压缩记录，当前分支会记下失效状态。仅在还没有输出内容或执行工具时，扩展才会用文本摘要请求补试一次。
 
 ### 会话回溯与微压缩
@@ -203,6 +207,7 @@ pi install git+https://github.com/ThomasZB/pi-config.git
 - `defaultTools` 添加 `["+grep", "+find", "+ls", "+codemode"]`。
 - `fastModel` 指定[辅助任务的默认轻量模型](#轻量模型)。
 - `autoCompact` 支持百分比或 token 数量。示例推荐 `"80%"`。未设置时沿用 Pi 原生压缩配置。设为 `"auto"` 可恢复原生阈值，设为 `"off"` 可关闭按阈值自动压缩。
+- `/autocompact mode prefer` 为当前模型优先尝试原生压缩，适用于通过 HTTPS 或本机回环地址访问的兼容 `openai-responses` 网关。`mode off` 仅使用文本摘要，`mode auto` 清除当前范围的覆盖。配置保存在 `nativeCompactionOverrides`，按完整的 `提供商/模型` 匹配，例如 `{ "relay/team/gpt-example": "prefer" }`。同一模型的项目配置优先，仍遵守原生压缩总开关和图片过滤设置。
 - 设置 `"nativeCompaction": false` 可关闭 [Codex 原生压缩](#自适应压缩)（默认 `true`）。项目配置 `.pi/settings.json` 优先于全局配置 `~/.pi/agent/settings.json`。关闭后不会删除已有的会话记录。
 - `subagent.scout` 默认为 `{ "timeoutSeconds": 600, "idleTimeoutSeconds": 120, "maxTurns": 50 }`。
 - `web`：`{ "deepseekApiKeyEnv": "DEEPSEEK_API_KEY" }`（可选配置 `tavilyApiKeyEnv` / `TAVILY_API_KEY`）。
@@ -215,7 +220,7 @@ pi install git+https://github.com/ThomasZB/pi-config.git
 | 命令 / 快捷键 / 启动参数 | 作用 |
 | :--- | :--- |
 | `/fast-model` | 选择或查看默认轻量模型。命令行参数的作用范围见[轻量模型](#轻量模型)。 |
-| `/autocompact [80% \| 160k \| off \| auto \| status \| now \| -p ...]`（`--autocompact`） | 配置或立即触发自适应自动压缩 |
+| `/autocompact [-p] [80% \| 160k \| off \| auto \| mode \| status \| now]`（`--autocompact`） | 打开压缩设置、调整阈值和压缩方式、查看状态或立即压缩 |
 | `/context` | 打开校准后的上下文占用拆解、微压缩省流与 Top 5 占用面板 |
 | `/recall [status \| smart on\|off \| ttl <分钟> \| compact [all] \| on \| off]` | 查看回溯索引并控制智能窗口微压缩 |
 | `/auto-mode [on \| off \| status]` | 查看或开关 Auto Mode 安全审核 |

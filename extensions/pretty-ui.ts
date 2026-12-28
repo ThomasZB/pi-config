@@ -10,6 +10,7 @@ import {
 	CompactionSummaryMessageComponent,
 	CustomEditor,
 	type ExtensionAPI,
+	type SessionEntry,
 	formatReadLineRange,
 	getLanguageFromPath,
 	getMarkdownTheme,
@@ -39,6 +40,7 @@ import {
 
 import { stripVTControlCharacters } from "node:util";
 import type { SubagentDetails } from "./subagent/index.ts";
+import { compactionLabel, rejected, reused } from "./compaction/notice.ts";
 
 const PROMPT_PREFIX_WIDTH = 2;
 const GLOBAL_STATE_KEY = Symbol.for("pretty-ui:globalState");
@@ -2204,11 +2206,34 @@ function installFullHistoryPreserver() {
 		imProto.__origHandleEvent = imProto.handleEvent;
 	}
 
+	// Pi omits the entry ID on a live card in the compact history view.
+	let cards: Map<string, string> | undefined;
+	let latestId: string | undefined;
+	function cardLabel(id?: string) {
+		if (!cards) {
+			const entries: SessionEntry[] = getGlobalState().lastInteractiveMode?.sessionManager?.getBranch() ?? [];
+			cards = new Map();
+			latestId = undefined;
+			const outcomes = new Map<string, string>();
+			for (let i = entries.length - 1; i >= 0; i--) {
+				const e = entries[i];
+				if (e.type === "custom" && typeof e.data === "string" && (e.customType === reused || e.customType === rejected)) {
+					if (!outcomes.has(e.data)) outcomes.set(e.data, e.customType);
+				} else if (e.type === "compaction") {
+					latestId ??= e.id;
+					cards.set(e.id, compactionLabel(e.details, outcomes.get(e.id)));
+				}
+			}
+		}
+		return cards.get(id ?? latestId ?? "");
+	}
+
 	const origRebuildChat = imProto.__origRebuildChat;
 	const origRenderInitial = imProto.__origRenderInitial;
 	const origHandleEvent = imProto.__origHandleEvent;
 
 	imProto.rebuildChatFromMessages = function () {
+		cards = undefined;
 		const st = getGlobalState();
 		st.lastInteractiveMode = this;
 		setActiveTui(this.ui);
@@ -2220,6 +2245,7 @@ function installFullHistoryPreserver() {
 	};
 
 	imProto.renderInitialMessages = function () {
+		cards = undefined;
 		const st = getGlobalState();
 		st.lastInteractiveMode = this;
 		setActiveTui(this.ui);
@@ -2254,12 +2280,13 @@ function installFullHistoryPreserver() {
 		} else if (event?.type === "agent_end") {
 			stopAnimTimerIfIdle();
 		}
+		const compacted = (event?.type === "compaction_end" && event.result && !event.aborted) ||
+			(event?.type === "entry_appended" && event.entry?.type === "compaction");
+		const replayed = event?.type === "entry_appended" && event.entry?.type === "custom" &&
+			(event.entry.customType === reused || event.entry.customType === rejected);
+		if (compacted || replayed) cards = undefined;
 		await origHandleEvent.call(this, event);
-		if (
-			st.keepFullHistory &&
-			((event?.type === "compaction_end" && event.result && !event.aborted) ||
-				(event?.type === "entry_appended" && event.entry?.type === "compaction"))
-		) {
+		if (st.keepFullHistory && compacted) {
 			this.rebuildChatFromMessages();
 			this.footer?.invalidate?.();
 			this.ui?.requestRender?.();
@@ -2276,20 +2303,24 @@ function installFullHistoryPreserver() {
 	compProto.render = function (width: number): readonly string[] {
 		const hovered = isHovered(this);
 		const pad = " ".repeat(Math.max(0, this.outputPad ?? 1));
-		const innerWidth = Math.max(20, width - visibleWidth(pad) * 2);
+		const ruleWidth = Math.max(6, width - visibleWidth(pad) * 2);
 		const tokenStr = Number(this.message?.tokensBefore ?? 0).toLocaleString();
 
 		const borderColor = (s: string) => fg(hovered ? "accent" : "borderMuted", s);
 		const chevron = disclosure(this.expanded, hovered);
 		const badge = hovered ? fg("accent", this.expanded ? "  收起摘要" : "  展开摘要") : "";
-		const titleText = `${chevron} ${bold("上下文已压缩")}  ${fg("muted", `压缩前 ${tokenStr} tokens · 已保留历史`)}${badge}`;
-		const ruleWidth = Math.max(6, innerWidth);
+		const label = cardLabel(this.messageId);
+		const title = `${chevron} ${bold("上下文已压缩")}${label ? "  " + fg("accent", label) : ""}`;
+		const remaining = ruleWidth - 4 - visibleWidth(title);
+		const meta = [`  压缩前 ${tokenStr} tokens · 已保留历史`, `  压缩前 ${tokenStr} tokens`, ""]
+			.find(s => visibleWidth(s + badge) <= remaining);
+		const titleText = meta === undefined ? title : title + fg("muted", meta) + badge;
 		const topRule = `${pad}${borderColor(`╭${"─".repeat(Math.max(1, ruleWidth - 2))}╮`)}`;
 		const bottomRule = `${pad}${borderColor(`╰${"─".repeat(Math.max(1, ruleWidth - 2))}╯`)}`;
-		const headerLine = `${pad}${borderColor("│")} ${truncateToWidth(titleText, Math.max(10, ruleWidth - 4), "…")}`;
+		const header = wrapTextWithAnsi(titleText, ruleWidth - 4).map(line => `${pad}${borderColor("│")} ${line}`);
 
 		if (!this.expanded) {
-			return [topRule, headerLine, bottomRule];
+			return [topRule, ...header, bottomRule];
 		}
 
 		const md = new Markdown(
@@ -2308,10 +2339,10 @@ function installFullHistoryPreserver() {
 				),
 			},
 		);
-		const mdLines = md.render(Math.max(16, ruleWidth - 4));
+		const mdLines = md.render(ruleWidth - 4);
 		const sepLine = `${pad}${borderColor(`├${"─".repeat(Math.max(1, ruleWidth - 2))}┤`)}`;
 		const bodyLines = mdLines.map((l: string) => `${pad}${borderColor("│")} ${l}`);
-		return [topRule, headerLine, sepLine, ...bodyLines, bottomRule];
+		return [topRule, ...header, sepLine, ...bodyLines, bottomRule];
 	};
 
 	compProto.handleMouse = function (event: TuiMouseEvent) {

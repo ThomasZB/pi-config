@@ -148,6 +148,12 @@ Use `/smart-copy` to always open the picker, including when your terminal interc
 `extensions/compaction-model.ts` manages automatic compaction and summary quality without adding
 tool schemas or system-prompt rules to the main conversation:
 
+- **One settings panel.** Open `/autocompact` for global settings or `/autocompact -p` for this
+  project. Set the automatic threshold, choose a compression method for the current model,
+  select a text summary model (`compaction.model`), or compact now. Manual `/compact` uses
+  the same method and summary settings. `/autocompact off` only disables threshold triggers.
+  `/autocompact status` shows the effective settings and whether a request has successfully
+  reused a native record. Opening the panel sends no test prompts.
 - **Percentage-first thresholds.** `/autocompact` accepts percentages such as `80%`, scaling with
   any model's `contextWindow` (160K on a 200K model, 800K on a 1M model). Fixed token thresholds such
   as `160k` are capped at 80% of the active window so switching to a smaller model still compacts in
@@ -165,10 +171,22 @@ tool schemas or system-prompt rules to the main conversation:
   auto-compaction, and `/tree` branch summaries: separating verified facts from hypotheses,
   recording verification status of edits, preserving ruled-out approaches, and keeping recall
   pointers.
-- **Codex native compaction (on by default).** This works with a direct `openai-codex` login, or
-  through a local Magpie gateway once its Codex provider hands on Codex's own compaction:
-  `magpie provider set codex compaction=native` (by default Magpie writes a summary of its own,
-  which the extension discards in favor of Pi's). Pi always keeps its standard text summary. With `nativeCompaction` enabled, the current Codex main model also compacts the full
+- **Codex native compaction.** Automatic mode recognizes direct `openai-codex` and local Magpie
+  routes of the form `codex/<model>` or `<provider>/codex/<model>`. Enable native forwarding
+  on each Magpie hop. For example, a local provider named `office` needs
+  `magpie provider set office compaction=native`, and the gateway serving Codex needs
+  `magpie provider set codex compaction=native`. If Magpie writes its own summary, Pi keeps
+  its text summary and stops retrying that route for the session. After changing the gateway,
+  reselect the method to retry.
+  The compaction card shows when a native record was generated and updates after a successful
+  request reuses it. If you compact immediately after starting, resuming or reloading Pi,
+  only a text summary is available. Send a normal message first to capture a fresh request.
+  When you restore a session, reload, switch models or navigate to a different branch, a hint
+  above the editor tells you whether Pi will try to reuse the latest native record. Switching
+  to another model uses the text summary. Switching back allows Pi to retry the original
+  record if it is still the latest compaction on that branch. Check `/autocompact status`
+  for the current model. The card shows the historical result.
+  Pi always keeps its standard text summary. With native compression enabled, the current Codex main model also compacts the full
   context window. Each compaction costs one extra request against your quota and may take longer.
   The session file stores the encrypted compaction object and its validation state. Compatible
   requests use the new window without appending the old tail. If the result is incompatible or
@@ -180,7 +198,9 @@ tool schemas or system-prompt rules to the main conversation:
   Creation requires a recent matching Codex request to reuse the filtered input. A custom
   `/compact` focus, overflow recovery, blocked images, or no matching request (for example,
   immediately after `/resume`) uses text compaction only. Existing checkpoints can still be
-  replayed after a restart. If Codex explicitly rejects one before returning any content,
+  replayed after a restart on direct Codex and recognized Magpie routes. Other gateways opted
+  in with `prefer` use a process-local identity and fall back to text after a restart.
+  If Codex explicitly rejects a record before returning any content,
   the extension marks it invalid on that branch and requests one retry with the text summary.
 
 ### Session recall and micro-compaction
@@ -326,6 +346,11 @@ With `pi install` or an existing configuration, check these values in your own `
 - `autoCompact` accepts percentages or token counts. The example recommends `"80%"`. If omitted,
   Pi's native compaction settings apply. Use `"auto"` for the native threshold or `"off"` to
   disable automatic threshold compaction.
+- `/autocompact mode prefer` opts the current model into native attempts on compatible
+  `openai-responses` gateways over HTTPS or loopback. `mode off` selects text only.
+  `mode auto` clears this scope's override. The settings key is `nativeCompactionOverrides`,
+  a map such as `{ "relay/team/gpt-example": "prefer" }` keyed by the full `provider/model`.
+  Project overrides take precedence for each model. The master switch and image filter still apply.
 - Set `"nativeCompaction": false` to disable [Codex native compaction](#adaptive-compaction)
   (default `true`). Project `.pi/settings.json` overrides global `~/.pi/agent/settings.json`.
   Turning it off leaves existing session records intact.
@@ -343,7 +368,7 @@ Optional environment variables: `DEEPSEEK_API_KEY`, `TAVILY_API_KEY`, `INTERACTI
 | Command / Shortcut / Flag | Action |
 | :--- | :--- |
 | `/fast-model` | Select or inspect the shared lightweight model. See [per-run flags](#fast-model). |
-| `/autocompact [80% \| 160k \| off \| auto \| status \| now \| -p ...]` (`--autocompact`) | Configure or trigger adaptive auto-compaction |
+| `/autocompact [-p] [80% \| 160k \| off \| auto \| mode \| status \| now]` (`--autocompact`) | Open compaction settings, set a threshold or method, inspect status, or compact now |
 | `/context` | Show calibrated token breakdown, micro-compaction savings, and top 5 consumers |
 | `/recall [status \| smart on\|off \| ttl <min> \| compact [all] \| on \| off]` | Inspect recall index and manage smart micro-compaction |
 | `/auto-mode [on \| off \| status]` | Toggle or inspect Auto Mode command review |

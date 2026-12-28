@@ -43,7 +43,7 @@
  * ```
  *
  * Interactive commands:
- * - `/autocompact`                      Open interactive threshold selector
+ * - `/autocompact`                      Open context compaction settings
  * - `/autocompact <80% | 75 | 160k>`    Set global auto-compact threshold
  * - `/autocompact -p <80%>`             Set project-level threshold (`.pi/settings.json`)
  * - `/autocompact off`                  Disable automatic threshold compaction
@@ -74,8 +74,9 @@ import {
 	withFileMutationQueue,
 } from "@earendil-works/pi-coding-agent";
 
-import { fuzzyFilter, Input, SelectList, truncateToWidth } from "@earendil-works/pi-tui";
+import { choose } from "./compaction/menu.ts";
 import { installNativeCompaction } from "./compaction/native.ts";
+import { compactionLabel, hasCheckpoint, replayOutcome, reused, textResult } from "./compaction/notice.ts";
 
 const VALID_THINKING_LEVELS: readonly ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
@@ -116,6 +117,7 @@ type RawAutoCompactValue = boolean | number | string | RawAutoCompactObject;
 interface RawSettingsFile {
 	autoCompact?: RawAutoCompactValue;
 	nativeCompaction?: boolean;
+	nativeCompactionOverrides?: Record<string, "prefer" | "off">;
 	images?: { blockImages?: boolean };
 	fastModel?: string | string[];
 	fastThinkingLevel?: string;
@@ -417,7 +419,7 @@ function resolveAutoCompactConfig(
 		enabled: true,
 		mode: "native",
 		source: chosenSource,
-		label: `native (预留 ${formatCompactTokens(nativeReserve)})`,
+		label: `Pi 默认阈值（预留 ${formatCompactTokens(nativeReserve)}）`,
 		triggerTokens,
 		reserveTokens: Math.max(0, safeWindow - triggerTokens),
 		hardLimitTokens: Math.max(triggerTokens, nativeLimit),
@@ -469,33 +471,23 @@ async function updateJsonSettings(
 	updater: (data: RawSettingsFile) => void,
 ): Promise<void> {
 	await withFileMutationQueue(filePath, async () => {
-		let data: RawSettingsFile = {};
-		if (fs.existsSync(filePath)) {
-			try {
-				const raw = fs.readFileSync(filePath, "utf-8").replace(/^\uFEFF/, "");
-				const parsed = JSON.parse(raw);
-				if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
-					data = parsed as RawSettingsFile;
-				}
-			} catch {
-				// Start fresh if malformed
-			}
-		}
+		const data = fs.existsSync(filePath) ? readJsonSettings(filePath) : {};
+		if (!data) throw new Error(`无法解析设置文件，已保留原文件 ${filePath}`);
 		updater(data);
 		await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
 		await fs.promises.writeFile(filePath, `${JSON.stringify(data, null, 2)}\n`, "utf-8");
 	});
 }
 
-function resolveConfig(pi: ExtensionAPI, cwd: string): CompactionModelConfig {
-	const flagModel = pi.getFlag("compact-model") ?? pi.getFlag("fast-model");
+function resolveConfig(pi: ExtensionAPI, cwd: string, fastOnly = false): CompactionModelConfig {
+	const flagModel = (fastOnly ? undefined : pi.getFlag("compact-model")) ?? pi.getFlag("fast-model");
 	const flagCandidates = parseModelCandidates(flagModel);
 
 	const envCandidates = parseModelCandidates(
-		process.env.PI_COMPACTION_MODEL ?? process.env.PI_FAST_MODEL,
+		(fastOnly ? undefined : process.env.PI_COMPACTION_MODEL) ?? process.env.PI_FAST_MODEL,
 	);
 	const envThinking = parseThinkingLevel(
-		process.env.PI_COMPACTION_THINKING ?? process.env.PI_FAST_THINKING,
+		(fastOnly ? undefined : process.env.PI_COMPACTION_THINKING) ?? process.env.PI_FAST_THINKING,
 	);
 
 	const projectSettingsPath = path.join(cwd, ".pi", "settings.json");
@@ -505,27 +497,23 @@ function resolveConfig(pi: ExtensionAPI, cwd: string): CompactionModelConfig {
 	const globalSettings = readJsonSettings(globalSettingsPath);
 
 	const projectCandidates = parseModelCandidates(
-		projectSettings?.compaction?.model ??
-			projectSettings?.compactionModel ??
+		(fastOnly ? undefined : projectSettings?.compaction?.model ?? projectSettings?.compactionModel) ??
 			projectSettings?.fast?.model ??
 			projectSettings?.fastModel,
 	);
 	const globalCandidates = parseModelCandidates(
-		globalSettings?.compaction?.model ??
-			globalSettings?.compactionModel ??
+		(fastOnly ? undefined : globalSettings?.compaction?.model ?? globalSettings?.compactionModel) ??
 			globalSettings?.fast?.model ??
 			globalSettings?.fastModel,
 	);
 
 	const projectThinking = parseThinkingLevel(
-		projectSettings?.compaction?.thinkingLevel ??
-			projectSettings?.compactionThinkingLevel ??
+		(fastOnly ? undefined : projectSettings?.compaction?.thinkingLevel ?? projectSettings?.compactionThinkingLevel) ??
 			projectSettings?.fast?.thinkingLevel ??
 			projectSettings?.fastThinkingLevel,
 	);
 	const globalThinking = parseThinkingLevel(
-		globalSettings?.compaction?.thinkingLevel ??
-			globalSettings?.compactionThinkingLevel ??
+		(fastOnly ? undefined : globalSettings?.compaction?.thinkingLevel ?? globalSettings?.compactionThinkingLevel) ??
 			globalSettings?.fast?.thinkingLevel ??
 			globalSettings?.fastThinkingLevel,
 	);
@@ -630,6 +618,7 @@ function compactionHeaders(headers?: ProviderHeaders): Record<string, string> | 
 async function resolveCompactionTarget(
 	pi: ExtensionAPI,
 	ctx: ExtensionContext,
+	config = resolveConfig(pi, ctx.cwd),
 ): Promise<
 	| {
 			model: Model<Api>;
@@ -642,8 +631,6 @@ async function resolveCompactionTarget(
 	  }
 	| undefined
 > {
-	const config = resolveConfig(pi, ctx.cwd);
-
 	const fallbackToSessionModel = async (thinkingOverride?: ThinkingLevel) => {
 		if (!ctx.model) return undefined;
 		const auth = await ctx.modelRegistry.getApiKeyAndHeaders(ctx.model);
@@ -1244,13 +1231,44 @@ function collectPreviousHookBranchFiles(entries: SessionEntry[]): {
 	return { readFiles, modifiedFiles };
 }
 
+type NativeMode = "auto" | "prefer" | "off";
+const modeLabels = { auto: "自动", prefer: "优先使用原生压缩", off: "仅使用文本摘要" };
+const sources = { flag: "启动参数", env: "环境变量", project: "项目", global: "全局", default: "默认" };
+const modelKey = (m: { provider: string; id: string }) => `${m.provider}/${m.id}`;
+
+function nativePolicy(cwd: string, key: string) {
+	const local = readJsonSettings(path.join(cwd, ".pi", "settings.json"));
+	const global = readJsonSettings(path.join(getAgentDir(), "settings.json"));
+	const projectMode = local?.nativeCompactionOverrides?.[key];
+	const selected = projectMode ?? global?.nativeCompactionOverrides?.[key];
+	const mode: NativeMode = selected === "prefer" || selected === "off" ? selected : "auto";
+	// A separate compaction request must not bypass Pi's image filter.
+	const blocked = (local?.images?.blockImages ?? global?.images?.blockImages) ? "已禁用图片，仅使用文本摘要"
+		: (local?.nativeCompaction ?? global?.nativeCompaction ?? true) !== true ? "原生压缩已关闭" : undefined;
+	return { mode, blocked, source: projectMode ? "项目" : mode === "auto" ? "默认" : "全局" };
+}
+
+function thresholdLabel(ac: ResolvedAutoCompactConfig) {
+	if (!ac.enabled) return "已关闭";
+	const trigger = formatCompactTokens(ac.triggerTokens);
+	if (ac.mode === "native") return `跟随 Pi 默认设置 · ${trigger}`;
+	if (ac.mode === "tokens") return ac.clampedToWindow ? `${ac.label} · 实际 ${trigger}` : ac.label;
+	return `${ac.label} · ${trigger}`;
+}
+
+function chooseModel(ctx: ExtensionContext, title: string, fallback: string, current?: string) {
+	const models = [...ctx.modelRegistry.getAvailable()].sort((a, b) =>
+		Number(isFastModel(b)) - Number(isFastModel(a)) || modelKey(a).localeCompare(modelKey(b)));
+	return choose(ctx, title, [
+		{ value: "default", label: fallback },
+		...models.map(m => ({ value: modelKey(m), label: modelKey(m) })),
+	], { current: current ?? "default", search: true });
+}
+
 export default function compactionModelExtension(pi: ExtensionAPI): void {
-	const enhance = installNativeCompaction(pi, cwd => {
-		const local = readJsonSettings(path.join(cwd, ".pi", "settings.json"));
-		const global = readJsonSettings(path.join(getAgentDir(), "settings.json"));
-		// A separate compaction request must not bypass Pi's image filter.
-		return (local?.nativeCompaction ?? global?.nativeCompaction ?? true) === true &&
-			!(local?.images?.blockImages ?? global?.images?.blockImages);
+	const enhance = installNativeCompaction(pi, (cwd, model) => {
+		const policy = nativePolicy(cwd, modelKey(model));
+		return policy.blocked ? "off" : policy.mode;
 	});
 	pi.registerFlag("fast-model", {
 		description: "Lightweight model for compaction, scout exploration, and branch summaries (e.g. anthropic/claude-haiku-4-5)",
@@ -1286,6 +1304,10 @@ export default function compactionModelExtension(pi: ExtensionAPI): void {
 		lastAutoCompactLeafId = ctx.sessionManager.getLeafId();
 		midTurnFailures = 0;
 		midTurnFailedAtTokens = undefined;
+		if (ctx.hasUI) {
+			const kind = compactionLabel(event.compactionEntry.details);
+			ctx.ui.notify(`上下文已压缩 · ${kind}`, "info");
+		}
 		if (!event.fromExtension) {
 			// Pi summarized with its own preparation: the size it left is not known here
 			lastAutoCompactPostTokens = undefined;
@@ -1426,11 +1448,12 @@ export default function compactionModelExtension(pi: ExtensionAPI): void {
 				);
 			}
 
-			// Pending drafts aren't in the captured branch. A custom summary request also
-			// needs the text path: the Codex trigger has no custom instructions field.
-			if (!event.entries.length && !ac.customInstructions?.trim()) {
-				result = await enhance(ctx, branch, result, ctx.signal);
-			}
+			// Pending messages (such as completed background jobs) belong after the
+			// checkpoint. They're not in the provider request it covers.
+			const pending = event.entries.some(e => e.type === "custom_message");
+			if (ac.customInstructions?.trim()) result = textResult(result, "instructions");
+			else if (event.entries.some(e => e.type !== "custom_message" && (e.type !== "custom" || e.customType !== reused))) result = textResult(result, "pending");
+			else result = await enhance(ctx, branch, result, ctx.signal);
 			if (ctx.signal?.aborted) return;
 			const estimatedAfter = tokensAfterCompaction(plan, result.summary);
 			lastAutoCompactPostTokens = estimatedAfter;
@@ -1446,14 +1469,12 @@ export default function compactionModelExtension(pi: ExtensionAPI): void {
 			};
 
 			if (isTui) {
-				const afterPct = ((estimatedAfter / contextWindow) * 100).toFixed(1);
-				ctx.ui.notify(
-					`✅ 轮内自动压缩完成：${formatCompactTokens(currentTokens)} → ~${formatCompactTokens(estimatedAfter)} (${afterPct}%)`,
-					"info",
-				);
+				const before = formatCompactTokens(currentTokens);
+				const resultLabel = compactionLabel(result.details) + (hasCheckpoint(result.details) ? "" : ` · 约 ${formatCompactTokens(estimatedAfter)}`);
+				ctx.ui.notify(`上下文已压缩 · 压缩前 ${before} · ${resultLabel}`, "info");
 			}
 
-			return { entries: [...event.entries, draft] };
+			return { entries: pending && hasCheckpoint(result.details) ? [draft, ...event.entries] : [...event.entries, draft] };
 		} catch (err) {
 			if (!ctx.signal?.aborted) {
 				midTurnFailures++;
@@ -1585,8 +1606,9 @@ export default function compactionModelExtension(pi: ExtensionAPI): void {
 			);
 			lastAutoCompactPostTokens = plan ? tokensAfterCompaction(plan, result.summary) : undefined;
 
-			const compaction = effectiveCustomInstructions?.trim() || event.reason === "overflow"
-				? result : await enhance(ctx, branchEntries, result, signal);
+			const compaction = effectiveCustomInstructions?.trim() ? textResult(result, "instructions")
+				: event.reason === "overflow" ? textResult(result, "overflow")
+				: await enhance(ctx, branchEntries, result, signal);
 			return signal.aborted ? { cancel: true } : { compaction };
 		} catch {
 			if (signal.aborted) {
@@ -1690,56 +1712,33 @@ export default function compactionModelExtension(pi: ExtensionAPI): void {
 		const clearFastModelSettings = (data: RawSettingsFile) => {
 			delete data.fastModel;
 			delete data.fast;
-			delete data.compactionModel;
-			if (data.compaction && typeof data.compaction === "object") {
-				delete data.compaction.model;
-				if (Object.keys(data.compaction).length === 0) {
-					delete data.compaction;
-				}
-			}
 		};
 
-		const saveFastModelSettings = (
-			data: RawSettingsFile,
-			modelValue: string | string[],
-			thinkingLevel?: ThinkingLevel,
-		) => {
+		const saveFastModelSettings = (data: RawSettingsFile, modelValue: string | string[]) => {
 			data.fastModel = modelValue;
-			// Clean legacy duplicate keys so settings.json stays tidy, without clobbering dedicated compaction settings
 			delete data.fast;
-			if (!data.compactionModel && !data.compaction?.model && data.compaction && typeof data.compaction === "object") {
-				if (thinkingLevel) {
-					data.compaction.thinkingLevel = thinkingLevel;
-				}
-				if (
-					Object.keys(data.compaction).length === 0 ||
-					(Object.keys(data.compaction).length === 1 && data.compaction.thinkingLevel === "off")
-				) {
-					delete data.compaction;
-				}
-			}
 		};
 
 		// 1. Status check
 		if (rawArgs === "status") {
-			const config = resolveConfig(pi, ctx.cwd);
+			const config = resolveConfig(pi, ctx.cwd, true);
 			if (config.models.length === 0) {
 				const activeModel = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "未选择";
 				const thinkingNote = config.thinkingLevel
 					? `（思考档位覆盖为: ${config.thinkingLevel}）`
 					: "";
 				ctx.ui.notify(
-					`当前轻量模型 (压缩 + Scout探索): 未单独配置，跟随主模型 (${activeModel}) ${thinkingNote}`,
+					`轻量模型跟随主模型 (${activeModel}) ${thinkingNote}`,
 					"info",
 				);
 				return;
 			}
-			const target = await resolveCompactionTarget(pi, ctx);
+			const target = await resolveCompactionTarget(pi, ctx, config);
 			const resolvedStr = target
 				? `✅ 已就绪: ${target.model.provider}/${target.model.id} (thinking: ${target.thinkingLevel})`
 				: "⚠️ 未匹配到可用模型，将回退到主模型";
 			ctx.ui.notify(
-				`轻量模型配置 [${config.source}] (用于压缩 + Scout探索): ${config.models.join(", ")} → ${resolvedStr}`,
+				`轻量模型 · ${sources[config.source]} · ${config.models.join(", ")} → ${resolvedStr}`,
 				"info",
 			);
 			return;
@@ -1751,7 +1750,7 @@ export default function compactionModelExtension(pi: ExtensionAPI): void {
 			if (fs.existsSync(projectSettingsPath)) {
 				await updateJsonSettings(projectSettingsPath, clearFastModelSettings);
 			}
-			ctx.ui.notify("✅ 已恢复默认：上下文压缩与 Scout 探索将跟随当前主对话模型", "info");
+			ctx.ui.notify("已恢复默认轻量模型，单独设置的摘要模型保持不变", "info");
 			return;
 		}
 
@@ -1768,10 +1767,6 @@ export default function compactionModelExtension(pi: ExtensionAPI): void {
 			}
 			await updateJsonSettings(globalSettingsPath, (data) => {
 				data.fastThinkingLevel = level === "off" ? undefined : level;
-				if (data.compaction && typeof data.compaction === "object") {
-					delete data.compaction.thinkingLevel;
-					if (Object.keys(data.compaction).length === 0) delete data.compaction;
-				}
 			});
 			ctx.ui.notify(`✅ 已将轻量模型思考等级设置为: ${level}`, "info");
 			return;
@@ -1802,12 +1797,12 @@ export default function compactionModelExtension(pi: ExtensionAPI): void {
 						: candidates;
 
 			await updateJsonSettings(targetFile, (data) => {
-				saveFastModelSettings(data, savedValue, "off");
+				saveFastModelSettings(data, savedValue);
 			});
 
 			if (matched) {
 				ctx.ui.notify(
-					`✅ 已设置${isProject ? "项目" : "全局"}轻量模型 (压缩 + Scout探索): ${matched.model.provider}/${matched.model.id}`,
+					`✅ 已设置${isProject ? "项目" : "全局"}轻量模型 · ${matched.model.provider}/${matched.model.id}`,
 					"info",
 				);
 			} else {
@@ -1819,97 +1814,17 @@ export default function compactionModelExtension(pi: ExtensionAPI): void {
 			return;
 		}
 
-		// 5. Interactive selector when called without arguments
-		const config = resolveConfig(pi, ctx.cwd);
-		const availableModels = ctx.modelRegistry.getAvailable();
-
-		// Sort fast/flash/haiku models first for convenience
-		const sortedModels = [...availableModels].sort((a, b) => {
-			const aFast = isFastModel(a) ? 0 : 1;
-			const bFast = isFastModel(b) ? 0 : 1;
-			if (aFast !== bFast) return aFast - bFast;
-			return `${a.provider}/${a.id}`.localeCompare(`${b.provider}/${b.id}`);
-		});
-
-		const currentDesc =
-			config.models.length > 0
-				? `当前: ${config.models.join(", ")}`
-				: "当前: 跟随主模型";
-
-		const FOLLOW_DEFAULT_OPTION = "🔄 跟随主对话模型 (默认)";
-		const options: string[] = [
-			FOLLOW_DEFAULT_OPTION,
-			...sortedModels.map((m) => {
-				const fullId = `${m.provider}/${m.id}`;
-				const tag = isFastModel(m) ? " ⚡ 推荐轻量/快速" : "";
-				const activeMark = config.models.includes(fullId) || config.models.includes(m.id) ? " ✓" : "";
-				return `${fullId}${tag}${activeMark}`;
-			}),
-		];
-
-		const title = `选择轻量模型 Fast Model — 用于上下文压缩 & Scout 探索 (${currentDesc})`;
-		const choice = ctx.mode === "tui"
-			? await ctx.ui.custom<string | undefined>((tui, theme, keybindings, done) => {
-				const search = new Input({ prompt: "搜索: ", placeholder: "模型名称或提供商 (如 haiku / flash)" });
-				const items = options.map((label) => ({ value: label, label }));
-				let filtered = items;
-				let selectedIndex = 0;
-				let list: SelectList | undefined;
-				return {
-					get focused() { return search.focused; },
-					set focused(value: boolean) { search.focused = value; },
-					render(width: number) {
-						const visibleRows = Math.max(1, Math.min(10, tui.terminal.rows - 8));
-						list = new SelectList(filtered, visibleRows, {
-							selectedPrefix: (text) => theme.fg("accent", text),
-							selectedText: (text) => theme.fg("accent", text),
-							description: (text) => theme.fg("muted", text),
-							scrollInfo: (text) => theme.fg("dim", text),
-							noMatch: () => theme.fg("muted", "  没有匹配的模型"),
-						});
-						list.setSelectedIndex(selectedIndex);
-						list.onSelectionChange = (item) => { selectedIndex = filtered.indexOf(item); };
-						list.onSelect = (item) => done(item.value);
-						list.onCancel = () => done(undefined);
-						return [
-							truncateToWidth(theme.fg("accent", title), width),
-							...search.render(width),
-							...list.render(width),
-							truncateToWidth(theme.fg("dim", "输入筛选 · ↑↓ 选择 · Enter 确认 · Esc 取消"), width),
-						];
-					},
-					handleInput(data: string) {
-						if ((["tui.select.up", "tui.select.down", "tui.select.confirm", "tui.select.cancel"] as const)
-							.some((action) => keybindings.matches(data, action))) {
-							list?.handleInput(data);
-						} else {
-							search.handleInput(data);
-							filtered = fuzzyFilter(items, search.getValue(), (item) => item.label);
-							selectedIndex = 0;
-						}
-						tui.requestRender();
-					},
-					invalidate() { search.invalidate(); list?.invalidate(); },
-				};
-			})
-			: await ctx.ui.select(title, options);
+		const current = resolveConfig(pi, ctx.cwd, true).models[0];
+		const choice = await chooseModel(ctx, "轻量模型 · Scout 等辅助任务", "跟随主对话模型", current);
 		if (!choice) return;
 
-		if (choice === FOLLOW_DEFAULT_OPTION) {
+		if (choice === "default") {
 			await updateJsonSettings(globalSettingsPath, clearFastModelSettings);
-			ctx.ui.notify("✅ 已恢复默认：上下文压缩与 Scout 探索将跟随当前主对话模型", "info");
+			ctx.ui.notify("全局轻量模型已恢复为跟随主对话模型", "info");
 			return;
 		}
-
-		const selectedFullId = choice.split(" ")[0].trim();
-		await updateJsonSettings(globalSettingsPath, (data) => {
-			saveFastModelSettings(data, selectedFullId, "off");
-		});
-
-		ctx.ui.notify(
-			`✅ 已设置全局轻量模型 (压缩 + Scout探索): ${selectedFullId}`,
-			"info",
-		);
+		await updateJsonSettings(globalSettingsPath, data => saveFastModelSettings(data, choice));
+		ctx.ui.notify(`全局轻量模型已设为 ${choice}`, "info");
 	};
 
 	const commandCompletions = (prefix: string) => {
@@ -1924,7 +1839,7 @@ export default function compactionModelExtension(pi: ExtensionAPI): void {
 	};
 
 	pi.registerCommand("fast-model", {
-		description: "查看或设置轻量模型 Fast Model (统一用于上下文压缩 /compact、Scout 代码探索、Auto Mode 安全审核)",
+		description: "选择轻量模型，用于 Scout、自动审核和未单独配置的摘要任务",
 		getArgumentCompletions: commandCompletions,
 		handler: fastModelCommandHandler,
 	});
@@ -1990,15 +1905,6 @@ export default function compactionModelExtension(pi: ExtensionAPI): void {
 		};
 
 		await updateJsonSettings(targetPath, saveValue);
-		// If resetting to native globally and project settings also had an override, leave project only if `-p` wasn't used?
-		// Better: if user runs `/autocompact auto` without `-p` while project has an override, note it clearly.
-		if (!isProject && parsed.mode === "native" && fs.existsSync(projectSettingsPath)) {
-			const proj = readJsonSettings(projectSettingsPath);
-			if (proj?.autoCompact !== undefined) {
-				await updateJsonSettings(projectSettingsPath, saveValue);
-			}
-		}
-
 		// Reset anti-loop guard so a newly lowered threshold can trigger on next turn
 		lastAutoCompactLeafId = null;
 		lastAutoCompactPostTokens = undefined;
@@ -2008,40 +1914,8 @@ export default function compactionModelExtension(pi: ExtensionAPI): void {
 		const usage = ctx.getContextUsage();
 		const contextWindow = usage?.contextWindow ?? ctx.model?.contextWindow ?? 200_000;
 		const effective = resolveAutoCompactConfig(pi, ctx.cwd, contextWindow, ctx.model);
-		const scopeLabel = isProject ? "项目" : "全局";
-		const modelName = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "当前模型";
-
-		if (!effective.enabled) {
-			ctx.ui.notify(
-				`⏸️ 已关闭${scopeLabel}自动压缩 (仍可手动 /compact，物理溢出时仍自动兜底恢复)`,
-				"info",
-			);
-			return true;
-		}
-
-		if (effective.mode === "native") {
-			ctx.ui.notify(
-				`✅ 已恢复 Pi 原生默认策略：预留 ${formatCompactTokens(effective.reserveTokens)} 缓冲 (${modelName} 约 ${formatCompactTokens(effective.triggerTokens)} 触发)`,
-				"info",
-			);
-			return true;
-		}
-
-		const fixedTokenHint =
-			effective.mode === "tokens"
-				? effective.clampedToWindow
-					? `（受 80% 窗口上限约束，实际按 ${formatCompactTokens(effective.triggerTokens)} 触发）`
-					: "（小窗口模型自动按 min(阈值, 80% 窗口) 钳制；若需随大模型窗口缩放可用百分比如 80%）"
-				: "";
-		const overNotice =
-			usage?.tokens !== null && usage?.tokens !== undefined && usage.tokens >= effective.triggerTokens
-				? ` · 当前已用 ${formatCompactTokens(usage.tokens)}，将在下一轮工具/回复边界自动压缩（或输入 /autocompact now 立即压缩）`
-				: "";
-
-		ctx.ui.notify(
-			`✅ 已设置${scopeLabel}自动压缩阈值: ${effective.label} → ${modelName} 满 ~${formatCompactTokens(effective.triggerTokens)}/${formatCompactTokens(contextWindow)} 时触发${fixedTokenHint}${overNotice}`,
-			"info",
-		);
+		const scope = isProject ? "项目" : "全局";
+		ctx.ui.notify(`${scope}阈值已更新 · 当前自动压缩 ${thresholdLabel(effective)}（${sources[effective.source]}）`, "info");
 		return true;
 	};
 
@@ -2059,203 +1933,149 @@ export default function compactionModelExtension(pi: ExtensionAPI): void {
 		const usage = ctx.getContextUsage();
 		const contextWindow = usage?.contextWindow ?? ctx.model?.contextWindow ?? 200_000;
 		const usedTokens = usage?.tokens ?? null;
-		const ac = resolveAutoCompactConfig(pi, ctx.cwd, contextWindow, ctx.model);
-		const modelLabel = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "未选择模型";
-
-		// 1. `/autocompact status`
-		if (rawArgs.toLowerCase() === "status") {
-			if (!ac.enabled) {
-				ctx.ui.notify(
-					`自动压缩状态 [${ac.source}]: 已关闭 (off) · 当前上下文: ${usedTokens !== null ? `${formatCompactTokens(usedTokens)}/` : ""}${formatCompactTokens(contextWindow)} (${modelLabel})`,
-					"info",
-				);
+		const scope = isProject ? "项目" : "全局";
+		const file = isProject ? path.join(ctx.cwd, ".pi", "settings.json") : path.join(getAgentDir(), "settings.json");
+		const key = ctx.model ? modelKey(ctx.model) : "";
+		const runNow = () => {
+			ctx.compact({
+				customInstructions: resolveAutoCompactConfig(pi, ctx.cwd, contextWindow, ctx.model).customInstructions,
+				onError: err => { if (ctx.hasUI) ctx.ui.notify(`压缩失败 · ${err.message}`, "error"); },
+			});
+		};
+		const setMode = async (value: string) => {
+			if (!key || (value !== "auto" && value !== "prefer" && value !== "off")) {
+				ctx.ui.notify(key ? "请选择 auto、prefer 或 off" : "请先选择主模型", "warning");
 				return;
 			}
-			const pctTrigger = ((ac.triggerTokens / contextWindow) * 100).toFixed(1);
-			const remaining =
-				usedTokens !== null ? Math.max(0, ac.triggerTokens - usedTokens) : undefined;
-			const usagePart =
-				usedTokens !== null
-					? ` · 当前已用 ${formatCompactTokens(usedTokens)} (${((usedTokens / contextWindow) * 100).toFixed(1)}%)，距触发还剩 ~${formatCompactTokens(remaining!)}`
-					: "";
-			const clampedNote =
-				ac.mode === "tokens" && ac.clampedToWindow
-					? ` [已按 80% 窗口上限钳制]`
-					: "";
-			ctx.ui.notify(
-				`自动压缩配置 [${ac.source}]: ${ac.label} → 在 ~${formatCompactTokens(ac.triggerTokens)}/${formatCompactTokens(contextWindow)} (${pctTrigger}%)${clampedNote} 轮内自动触发${usagePart}`,
-				"info",
-			);
-			return;
-		}
-
-		// 2. `/autocompact now` — immediate manual trigger with configured guidelines
-		if (rawArgs.toLowerCase() === "now") {
-			ctx.ui.notify("📦 正在立即执行上下文压缩...", "info");
-			ctx.compact({
-				customInstructions: ac.customInstructions,
-				onComplete: () => {
-					if (ctx.hasUI) ctx.ui.notify("✅ 上下文压缩完成", "info");
-				},
-				onError: (err) => {
-					if (ctx.hasUI) ctx.ui.notify(`压缩失败: ${err.message}`, "error");
-				},
+			await updateJsonSettings(file, data => {
+				const overrides = { ...data.nativeCompactionOverrides };
+				if (value === "auto") delete overrides[key];
+				else overrides[key] = value;
+				if (Object.keys(overrides).length) data.nativeCompactionOverrides = overrides;
+				else delete data.nativeCompactionOverrides;
 			});
-			return;
-		}
+			await enhance.reset(ctx);
+			const policy = nativePolicy(ctx.cwd, key);
+			const effective = policy.blocked ?? modeLabels[policy.mode];
+			ctx.ui.notify(`${scope} · ${key} · ${value === "auto" ? "已清除覆盖" : modeLabels[value]}` +
+				(policy.blocked || policy.mode !== value ? ` · 当前生效为${effective}` : ""), "info");
+		};
 
-		// 3. Direct argument: `/autocompact [-p] 80% | off | auto | 160k`
-		if (rawArgs.length > 0) {
+		const command = rawArgs.toLowerCase();
+		if (command === "now") return runNow();
+		if (/^mode\s+/.test(command)) return setMode(command.slice(4).trim());
+		if (command && command !== "status" && command !== "mode") {
 			await applyAutoCompactSetting(ctx, rawArgs, isProject);
 			return;
 		}
 
-		// 4. Interactive selector when called without threshold argument
-		const pctTokens = (pct: number) =>
-			formatCompactTokens(
-				Math.min(
-					Math.round((pct / 100) * contextWindow),
-					Math.max(MIN_TOKEN_THRESHOLD, contextWindow - MIN_SUMMARY_HEADROOM_TOKENS),
-				),
-			);
+		const windowSize = formatCompactTokens(contextWindow);
+		const usageLabel = usedTokens === null ? `窗口 ${windowSize}`
+			: `${formatCompactTokens(usedTokens)} / ${windowSize} · ${Math.round(100 * usedTokens / contextWindow)}%`;
+		let cursor = "threshold";
+		while (true) {
+			const ac = resolveAutoCompactConfig(pi, ctx.cwd, contextWindow, ctx.model);
+			const policy = nativePolicy(ctx.cwd, key);
+			const config = resolveConfig(pi, ctx.cwd);
+			const summary = config.models.join(", ") || "跟随主模型";
+			const native = policy.blocked ?? (ac.customInstructions?.trim()
+				? "已设置自定义要求，使用文本摘要" : await enhance.status(ctx));
+			const mode = policy.mode === "off" ? modeLabels.off : `${modeLabels[policy.mode]} · ${native}`;
+			if (command === "status") {
+				const branch = ctx.sessionManager.getBranch();
+				const last = getLatestCompactionEntry(branch);
+				const remaining = ac.enabled && usedTokens !== null
+					? ` · 剩余 ${formatCompactTokens(Math.max(0, ac.triggerTokens - usedTokens))}` : "";
+				ctx.ui.notify([
+					`上下文压缩  ${key || "未选择模型"}`,
+					`当前用量  ${usageLabel}`,
+					`自动压缩  ${thresholdLabel(ac)}${remaining} · ${sources[ac.source]}`,
+					`压缩方式  ${mode} · ${policy.source}`,
+					`摘要模型  ${summary} · ${sources[config.source]}`,
+					...(last ? [`上次压缩  ${compactionLabel(last.details, replayOutcome(branch, last.id))} · 压缩前 ${formatCompactTokens(last.tokensBefore)}`] : []),
+				].join("\n"), "info");
+				return;
+			}
 
-		const presets: Array<{ spec: string; label: string; isActive: boolean }> = [
-			{
-				spec: "80%",
-				label: `⚡ 80% — 推荐平衡档 (${modelLabel} 约 ${pctTokens(80)}/${formatCompactTokens(contextWindow)} 触发，换大模型自动扩容)`,
-				isActive: ac.enabled && ac.mode === "percent" && ac.percent === 80,
-			},
-			{
-				spec: "75%",
-				label: `🎯 75% — 积极精简档 (约 ${pctTokens(75)} 触发，防超长上下文后段注意力退化)`,
-				isActive: ac.enabled && ac.mode === "percent" && ac.percent === 75,
-			},
-			{
-				spec: "85%",
-				label: `📦 85% — 标准水位档 (约 ${pctTokens(85)} 触发，对标 Claude Code / Qwen 默认水位)`,
-				isActive: ac.enabled && ac.mode === "percent" && ac.percent === 85,
-			},
-			{
-				spec: "90%",
-				label: `🚀 90% — 宽松保留档 (约 ${pctTokens(90)} 触发，尽可能保留原始对话记录)`,
-				isActive: ac.enabled && ac.mode === "percent" && ac.percent === 90,
-			},
-			{
-				spec: "native",
-				label: `🔧 native — Pi 原生默认 (固定预留末尾 ${formatCompactTokens(DEFAULT_COMPACTION_SETTINGS.reserveTokens)} 缓冲)`,
-				isActive: ac.enabled && ac.mode === "native",
-			},
-			{
-				spec: "__custom__",
-				label: `✏️ 自定义阈值... (输入任意百分比 ${MIN_PERCENT_THRESHOLD}%–${MAX_PERCENT_THRESHOLD}% 或 Token 数如 160k)`,
-				isActive:
-					ac.enabled &&
-					((ac.mode === "percent" && ![75, 80, 85, 90].includes(ac.percent ?? 0)) ||
-						ac.mode === "tokens"),
-			},
-			{
-				spec: "off",
-				label: "⏸️ off — 关闭自动压缩 (仅保留手动 /compact 与溢出恢复)",
-				isActive: !ac.enabled,
-			},
-		];
-
-		const items = presets.map((p) => ({
-			value: p.spec,
-			label: `${p.label}${p.isActive ? " ✓" : ""}`,
-		}));
-
-		const scopeTag = isProject ? "项目级 .pi/settings.json" : "全局 settings.json";
-		const title = `设置自动压缩阈值 Auto-Compact [${scopeTag}] (当前生效: ${ac.label})`;
-
-		const selectedSpec =
-			ctx.mode === "tui"
-				? await ctx.ui.custom<string | undefined>((tui, theme, keybindings, done) => {
-						let selectedIndex = Math.max(
-							0,
-							presets.findIndex((p) => p.isActive),
-						);
-						let list: SelectList | undefined;
-						return {
-							render(width: number) {
-								list = new SelectList(items, items.length, {
-									selectedPrefix: (text) => theme.fg("accent", text),
-									selectedText: (text) => theme.fg("accent", text),
-									description: (text) => theme.fg("muted", text),
-									scrollInfo: (text) => theme.fg("dim", text),
-									noMatch: () => theme.fg("muted", "  无匹配项"),
-								});
-								list.setSelectedIndex(selectedIndex);
-								list.onSelectionChange = (item) => {
-									selectedIndex = items.indexOf(item);
-								};
-								list.onSelect = (item) => done(item.value);
-								list.onCancel = () => done(undefined);
-								return [
-									truncateToWidth(theme.fg("accent", title), width),
-									...list.render(width),
-									truncateToWidth(
-										theme.fg("dim", "↑↓ 选择 · Enter 确认 · Esc 取消 (百分比随模型上下文窗口自动缩放)"),
-										width,
-									),
-								];
-							},
-							handleInput(data: string) {
-								if (
-									(["tui.select.up", "tui.select.down", "tui.select.confirm", "tui.select.cancel"] as const).some(
-										(action) => keybindings.matches(data, action),
-									)
-								) {
-									list?.handleInput(data);
-									tui.requestRender();
-								}
-							},
-							invalidate() {
-								list?.invalidate();
-							},
-						};
-					})
-				: await ctx.ui
-						.select(
-							title,
-							items.map((i) => i.label),
-						)
-						.then((picked) => items.find((i) => i.label === picked)?.value);
-
-		if (!selectedSpec) return;
-
-		if (selectedSpec === "__custom__") {
-			const customVal = await ctx.ui.input(
-				"输入自动压缩阈值 (推荐百分比，随模型窗口自动缩放):",
-				ac.mode === "percent" ? `${ac.percent}%` : ac.mode === "tokens" ? ac.label : "80%",
-			);
-			if (!customVal?.trim()) return;
-			await applyAutoCompactSetting(ctx, customVal.trim(), isProject);
-			return;
+			const action = command === "mode" ? "mode" : await choose(ctx, `上下文压缩 · ${scope}设置`, [
+				{ value: "threshold", label: "自动压缩", detail: thresholdLabel(ac),
+					hint: `当前阈值来自${sources[ac.source]}设置。关闭后仍可使用 /compact。` },
+				{ value: "mode", label: "压缩方式", detail: mode,
+					hint: `当前使用${policy.source}设置。仅对当前模型生效，手动和自动压缩共用。` },
+				{ value: "model", label: "摘要模型", detail: summary,
+					hint: `当前使用${sources[config.source]}设置。用于文本和分支摘要，原生压缩使用主模型。` },
+				{ value: "now", label: "立即压缩", hint: "按当前设置压缩一次，与 /compact 相同。" },
+			], { subtitle: `${usageLabel}   ${ctx.model?.name || key || "未选择模型"}`, cursor });
+			if (!action) return;
+			cursor = action;
+			if (action === "now") return runNow();
+			if (action === "mode") {
+				if (!key) { ctx.ui.notify("请先选择主模型", "warning"); return; }
+				const scopedMode = readJsonSettings(file)?.nativeCompactionOverrides?.[key] ?? "auto";
+				const value = await choose(ctx, `压缩方式 · ${scope} · ${native}`, [
+					{ value: "auto", label: isProject ? "跟随全局设置" : modeLabels.auto, hint: isProject
+						? "清除项目覆盖，跟随全局设置。" : "识别已知的 Codex 路由。生成原生记录会多用一次模型请求。" },
+					{ value: "prefer", label: modeLabels.prefer,
+						hint: "对兼容的 Responses 网关也尝试原生压缩。每次多发一次请求，失败时使用文本摘要。" },
+					{ value: "off", label: modeLabels.off, hint: "保留已有记录，停止生成和复用原生压缩记录。" },
+				], { subtitle: key, current: scopedMode });
+				if (value) await setMode(value);
+				if (command) return;
+			} else if (action === "model") {
+				const data = readJsonSettings(file);
+				const current = parseModelCandidates(data?.compaction?.model ?? data?.compactionModel)[0];
+				const choice = await chooseModel(ctx, `摘要模型 · ${scope}设置`, "使用默认配置（轻量模型或主模型）", current);
+				if (!choice) continue;
+				await updateJsonSettings(file, settings => {
+					delete settings.compactionModel;
+					if (choice === "default") {
+						if (settings.compaction) {
+							delete settings.compaction.model;
+							if (!Object.keys(settings.compaction).length) delete settings.compaction;
+						}
+					} else {
+						(settings.compaction ??= {}).model = choice;
+					}
+				});
+			} else {
+				const presets = [75, 80, 85, 90];
+				const scoped = parseAutoCompactSpec(readJsonSettings(file)?.autoCompact);
+				const selected = scoped?.mode === "percent" && presets.includes(scoped.percent) ? `${scoped.percent}%`
+					: scoped?.mode === "tokens" || scoped?.mode === "percent" ? "custom" : scoped?.mode ?? "native";
+				const custom = scoped?.mode === "tokens" ? formatCompactTokens(scoped.tokens)
+					: scoped?.mode === "percent" ? `${scoped.percent}%` : "";
+				let spec = await choose(ctx, `自动压缩 · ${scope}设置`, [
+					...presets.map(pct => ({
+						value: `${pct}%`, label: `${pct}%`,
+						detail: formatCompactTokens(Math.max(MIN_TOKEN_THRESHOLD, Math.min(Math.round(contextWindow * pct / 100), contextWindow - MIN_SUMMARY_HEADROOM_TOKENS))),
+					})),
+					{ value: "custom", label: "自定义阈值…", detail: selected === "custom" ? custom : "" },
+					{ value: "native", label: isProject && !scoped?.customInstructions ? "跟随全局设置" : "跟随 Pi 默认设置" },
+					{ value: "off", label: "关闭自动压缩", hint: "仍可手动压缩，并保留上下文溢出恢复。" },
+				], { subtitle: `窗口 ${windowSize} · 当前生效 ${thresholdLabel(ac)}`, current: selected });
+				if (spec === "custom") spec = (await ctx.ui.input("输入百分比或 Token 数，例如 80% 或 160k", custom || "80%"))?.trim();
+				if (spec) await applyAutoCompactSetting(ctx, spec, isProject);
+			}
 		}
-
-		await applyAutoCompactSetting(ctx, selectedSpec, isProject);
 	};
 
 	const autoCompactCompletions = (prefix: string) => {
 		const trimmed = prefix.trim().toLowerCase();
 		const staticItems = [
-			{ value: "80%", label: "80% — 推荐平衡档 (随模型窗口自动缩放)" },
-			{ value: "75%", label: "75% — 积极精简档 (防超长会话注意力退化)" },
-			{ value: "85%", label: "85% — 标准水位档" },
-			{ value: "90%", label: "90% — 宽松保留档" },
-			{ value: "200k", label: "200k — 固定水位上限 min(200k, 80% 窗口)，兼顾控成本与轮内自动压缩" },
-			{ value: "status", label: "status — 查看当前自动压缩水位与剩余空间" },
-			{ value: "now", label: "now — 立即执行一次上下文压缩" },
-			{ value: "auto", label: "auto — 恢复 Pi 原生默认 (预留 16.4k 缓冲)" },
+			...["80%", "75%", "85%", "90%"].map(value => ({ value, label: `${value} — 按上下文窗口比例触发` })),
+			{ value: "200k", label: "200k — 固定阈值，最高为窗口的 80%" },
+			{ value: "status", label: "status — 查看压缩设置和原生记录复用情况" },
+			{ value: "now", label: "now — 立即压缩" },
+			{ value: "auto", label: "auto — 恢复默认触发阈值" },
 			{ value: "off", label: "off — 关闭自动压缩" },
-			{ value: "-p 80%", label: "-p 80% — 为当前项目单独设置阈值" },
+			...Object.entries(modeLabels).map(([id, label]) => ({ value: `mode ${id}`, label: `mode ${id} — 当前模型 · ${label}` })),
+			{ value: "-p", label: "-p — 打开项目压缩设置" },
 		];
-		return staticItems.filter((item) => item.value.toLowerCase().startsWith(trimmed));
+		return staticItems.filter(item => item.value.startsWith(trimmed));
 	};
 
 	pi.registerCommand("autocompact", {
-		description: "查看或设置上下文自动压缩阈值 (如 /autocompact 80% 随模型窗口自动缩放、off 关闭、status 查看状态)",
+		description: "上下文压缩 · 自动阈值、压缩方式、摘要模型和立即压缩",
 		getArgumentCompletions: autoCompactCompletions,
 		handler: autoCompactCommandHandler,
 	});

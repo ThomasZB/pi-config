@@ -6,15 +6,32 @@ import {
 	type CompactionEntry, type CompactionResult, type ExtensionAPI, type ExtensionContext, type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 
-const invalidation = "native_compaction_rejected";
+import { rejected, replayOutcome, reused, textResult } from "./notice.ts";
+import { pinnedEdits } from "./recall.ts";
 const official = (url: string) => /^https:\/\/chatgpt\.com\/backend-api(?:\/codex(?:\/responses)?)?\/?$/.test(url);
-const loopback = (url: string) => /^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):\d+(?:\/|$)/.test(url);
-
 type Route = Pick<Model<Api>, "provider" | "api" | "id" | "baseUrl">;
+type Mode = "auto" | "prefer" | "off";
 const direct = (m: Route) => m.provider === "openai-codex" && m.api === "openai-codex-responses" && official(m.baseUrl);
-// A local magpie gateway hands on Codex's own item once its Codex provider has `compaction=native`.
-const gateway = (m: Route) => m.provider === "magpie" && m.api === "openai-responses" && m.id.startsWith("codex/") && loopback(m.baseUrl);
-const supported = (m: Route | undefined) => !!m && (direct(m) || gateway(m));
+const codexPath = /^(?:([^/]+)\/)?codex\/[^/]+$/;
+
+function supported(m: Route, mode: Mode) {
+	if (mode === "off") return false;
+	if (direct(m)) return true;
+	if (m.api !== "openai-responses" || !/^https?:\/\//.test(m.baseUrl) || /[\s\\?#]/.test(m.baseUrl)) return false;
+	const url = URL.parse(m.baseUrl);
+	if (!url || url.username || url.password) return false;
+	const local = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+	if (mode === "prefer") return local || url.protocol === "https:";
+	return local && m.provider === "magpie" && codexPath.test(m.id);
+}
+
+function magpieHint(model: Route) {
+	const match = codexPath.exec(model.id);
+	const provider = model.provider === "magpie" && match && (match[1] ?? "codex");
+	const hint = provider && /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(provider)
+		? `，可执行 magpie provider set ${provider} compaction=native` : "，请在对应的提供方启用原生压缩";
+	return `Magpie 返回文本摘要，本会话暂停重试${hint}`;
+}
 
 // Like the Codex client, replay the user's own messages next to the checkpoint: it only paraphrases them.
 // A long one is mostly pasted text, which the checkpoint covers, so only its two ends stay.
@@ -50,19 +67,31 @@ function item(value: unknown): Item | undefined {
 	return { type: "compaction", ...(typeof value.id === "string" && { id: value.id }), encrypted_content: value.encrypted_content };
 }
 
-async function identity(ctx: ExtensionContext) {
-	if (!ctx.model || !supported(ctx.model)) return;
-	const auth = await ctx.modelRegistry.getApiKeyAndHeaders(ctx.model);
+// Custom gateways expose no stable account ID. Persist only a random handle, never a key fingerprint.
+const gatewayAccounts = new Map<string, string>();
+async function identity(ctx: ExtensionContext, mode: Mode) {
+	const selected = ctx.model;
+	if (!selected || !supported(selected, mode)) return;
+	const auth = await ctx.modelRegistry.getApiKeyAndHeaders(selected);
 	if (!auth.ok || !auth.apiKey) return;
-	const model = { ...ctx.model, baseUrl: auth.baseUrl ?? ctx.model.baseUrl };
-	if (!supported(model)) return;
-	// The gateway holds the accounts. A checkpoint of another one is refused, which turn_end handles.
-	if (gateway(model)) return { model, apiKey: auth.apiKey, accountHash: hash(["gateway", model.baseUrl]) };
+	const model = { ...selected, baseUrl: auth.baseUrl ?? selected.baseUrl };
+	if (!supported(model, mode)) return;
+	const session = ctx.sessionManager.getSessionId();
+	const route = hash([session, model.provider, model.api, model.id, model.baseUrl]);
+	const credentials = { session, route, model, apiKey: auth.apiKey, headers: auth.headers };
+	if (!direct(model)) {
+		// Local Magpie owns account selection and rejects checkpoints from other accounts.
+		if (supported(model, "auto")) return { ...credentials, accountHash: hash(["gateway", model.baseUrl]) };
+		const key = hash([model.provider, model.api, model.baseUrl, auth.apiKey, auth.headers, model.headers]);
+		const accountHash = gatewayAccounts.get(key) ?? randomUUID();
+		gatewayAccounts.set(key, accountHash);
+		return { ...credentials, accountHash };
+	}
 	// Same account claim as Pi's Codex transport. Neither the token nor account ID is persisted.
 	const claims = JSON.parse(Buffer.from(auth.apiKey.split(".")[1], "base64url").toString());
 	const account = claims["https://api.openai.com/auth"]?.chatgpt_account_id;
 	if (typeof account !== "string" || !account) return;
-	return { model, apiKey: auth.apiKey, accountHash: hash([account, claims.sub]) };
+	return { ...credentials, accountHash: hash([account, claims.sub]) };
 }
 
 // Session entries are append-only. Hash each large tool result once, not on every request.
@@ -169,7 +198,7 @@ function replay(branch: SessionEntry[], model: Route): Replay | undefined {
 	const covered = branch.slice(0, at);
 	if (state.contextHash !== contextHash(covered, entry.summary, entry.firstKeptEntryId, checkpoint, model.id, state.accountHash, selection)) return;
 	for (const e of branch.slice(at + 1)) {
-		if (e.type === "custom" && e.customType === invalidation && e.data === entry.id) return;
+		if (e.type === "custom" && e.customType === rejected && e.data === entry.id) return;
 		if (e.type === "context_edit" && covered.some(old => old.id === e.targetId)) return;
 	}
 	const messages = buildSessionProjection(branch.slice(0, at + 1), entry.id).messages;
@@ -184,13 +213,26 @@ function replay(branch: SessionEntry[], model: Route): Replay | undefined {
 // Pi has no native compaction message type. Mark the kept span *only in the request copy*
 // so that the payload hook can remove exactly its rendered items (one Pi message can expand
 // to many tool/other items). Do not guess counts or drop newly injected context/queued input.
-function mark(messages: AgentMessage[], plan: Replay) {
+function mark(messages: AgentMessage[], plan: Replay, branch: SessionEntry[]) {
 	const index = messages.findIndex(m => m.role === "compactionSummary" && m.summary === plan.entry.summary);
 	if (index < 0) return;
 	let start = index + 1;
 	// Other extensions can insert transient notes immediately after the summary.
 	const expected = hash(plan.kept);
-	while (hash(messages.slice(start, start + plan.kept.length)) !== expected) {
+	let folded: string | undefined;
+	while (true) {
+		const actual = hash(messages.slice(start, start + plan.kept.length));
+		if (actual === expected) break;
+		// session_recall folds tool results in the request copy only. Accept exactly
+		// its persisted replacements, never an arbitrary edit to the retained span.
+		if (!folded) {
+			const edits = pinnedEdits(branch);
+			folded = edits.size ? hash(plan.kept.map(m => {
+				const edit = m.role === "toolResult" && edits.get(m.toolCallId);
+				return edit ? { ...m, content: [{ type: "text", text: edit.replacementText }] } : m;
+			})) : expected;
+		}
+		if (actual === folded) break;
 		if (messages[start]?.role !== "custom") return;
 		start++;
 	}
@@ -228,41 +270,133 @@ function replace(input: unknown[], marked: Marked) {
 interface Window {
 	leaf: string;
 	session: string;
-	model: string;
+	route: string;
 	accountHash: string;
 	replayed?: Set<string>;
 	payload: Record<string, unknown> & { input: unknown[] };
 }
 
-export function installNativeCompaction(pi: ExtensionAPI, enabled: (cwd: string) => boolean) {
-	let pending: Marked | undefined;
+export function installNativeCompaction(pi: ExtensionAPI, enabled: (cwd: string, model: Route) => boolean | Mode) {
+	let pending: (Marked & { session: string; model: string; provider: string }) | undefined;
 	let last: Window | undefined;
-	let active: string | undefined;
+	let active: { id: string; key: string; model: Route } | undefined;
 	let retry: string | undefined;
-	const summarizingGateways = new Set<string>();
-	const reset = () => { pending = undefined; active = undefined; retry = undefined; last = undefined; };
-	pi.on("session_start", reset);
-	pi.on("turn_start", reset);
+	let observed: { id: string; message: string } | undefined;
+	let hintVisible = false;
+	const states = new Map<string, string>();
+	const summarized = new Map<string, { message: string; reason: "gatewaySummary" | "unsupported" }>();
+	const waiting = "已生成，待复用";
+	const fallback = "原生压缩未完成，临时回退到文本摘要";
+	function mode(ctx: ExtensionContext): Mode {
+		if (!ctx.model) return "off";
+		const value = enabled(ctx.cwd, ctx.model);
+		return value === true ? "auto" : value === false ? "off" : value;
+	}
+	function recordStatus(ctx: ExtensionContext, branch: SessionEntry[], setting: Mode) {
+		const entry = getLatestCompactionEntry(branch);
+		const state = record(entry?.details) ? entry.details.nativeCompaction : undefined;
+		if (!entry || !record(state)) return;
+		if (replayOutcome(branch, entry.id) === rejected) return "原生记录已被拒绝，使用文本摘要";
+		if (state.provider !== ctx.model?.provider || state.model !== ctx.model?.id) return "模型与原生记录不匹配，使用文本摘要";
+		if (!ctx.model || !supported(ctx.model, setting)) return "当前设置使用文本摘要";
+	}
+	async function status(ctx: ExtensionContext) {
+		const setting = mode(ctx);
+		if (setting === "off") return "已关闭";
+		const branch = ctx.sessionManager.getBranch();
+		const current = recordStatus(ctx, branch, setting);
+		if (!ctx.model || !supported(ctx.model, setting)) return current ?? "使用文本摘要";
+		const auth = await identity(ctx, setting).catch(() => undefined);
+		if (!auth) return "认证或有效地址不可用，临时回退到文本摘要";
+		const saved = summarized.get(auth.route)?.message ?? states.get(auth.route + auth.accountHash);
+		if (saved) return saved;
+		if (current) return current;
+		const plan = replay(branch, auth.model);
+		if (plan) {
+			if (plan.accountHash !== auth.accountHash) return "账号或网关已变化，使用文本摘要";
+			if (observed?.id === plan.entry.id) return observed.message;
+			return replayOutcome(branch, plan.entry.id) === reused ? "此前已复用，下轮重新验证" : waiting;
+		}
+		const entry = getLatestCompactionEntry(branch);
+		return record(entry?.details) && entry.details.nativeCompaction ? "原生记录已失效，使用文本摘要" : "原生压缩待验证";
+	}
+	const reset = async (ctx: ExtensionContext) => {
+		observed = undefined;
+		clearHint(ctx);
+		const auth = await identity(ctx, mode(ctx)).catch(() => undefined);
+		if (!auth) return;
+		states.delete(auth.route + auth.accountHash);
+		summarized.delete(auth.route);
+	};
+	const clearTurn = () => { pending = undefined; active = undefined; retry = undefined; last = undefined; };
+	function clearHint(ctx: ExtensionContext) {
+		if (hintVisible) ctx.ui.setWidget("native-compaction", undefined);
+		hintVisible = false;
+	}
+	function transition(ctx: ExtensionContext, reload = false) {
+		clearTurn();
+		observed = undefined;
+		states.clear();
+		if (!ctx.hasUI || ctx.mode !== "tui") return;
+		const branch = ctx.sessionManager.getBranch();
+		const entry = getLatestCompactionEntry(branch);
+		const setting = mode(ctx);
+		let hint: string | undefined;
+		if (record(entry?.details) && entry.details.nativeCompaction) {
+			hint = recordStatus(ctx, branch, setting) ?? "已找到原生压缩记录，下轮尝试复用";
+		} else if (reload && ctx.model && supported(ctx.model, setting) && branch.some(e => e.type === "message")) {
+			hint = "如需原生压缩，请先对话一轮再执行 /compact";
+		}
+		if (!hint) return clearHint(ctx);
+		ctx.ui.setWidget("native-compaction", [ctx.ui.theme.fg("muted", hint)]);
+		hintVisible = true;
+	}
+	pi.on("session_start", (event, ctx) => { summarized.clear(); transition(ctx, event.reason === "reload"); });
+	pi.on("session_tree", (_, ctx) => transition(ctx));
+	pi.on("model_select", (_, ctx) => transition(ctx));
+	pi.on("agent_start", (_, ctx) => clearHint(ctx));
+	pi.on("session_before_compact", (_, ctx) => clearHint(ctx));
+	function missed(ctx: ExtensionContext, id: string, message: string) {
+		if (observed?.id === id && observed.message === message) return;
+		observed = { id, message };
+		if (ctx.hasUI) ctx.ui.notify(message, "info");
+	}
+	pi.on("turn_start", clearTurn);
 	pi.on("context_with_system", ({ messages }, ctx) => {
 		pending = undefined;
-		if (!ctx.model || !supported(ctx.model) ||
-			!messages.some(m => m.role === "compactionSummary") || !enabled(ctx.cwd)) return;
+		if (!ctx.model || !messages.some(m => m.role === "compactionSummary")) return;
+		const setting = mode(ctx);
+		if (!supported(ctx.model, setting)) return;
 		const branch = ctx.sessionManager.getBranch();
 		const plan = replay(branch, ctx.model);
-		if (!plan) return;
-		pending = mark(messages, plan);
-		if (pending) return { messages: pending.messages };
+		if (!plan) {
+			const entry = getLatestCompactionEntry(branch);
+			if (entry && record(entry.details) && entry.details.nativeCompaction && !recordStatus(ctx, branch, setting)) {
+				missed(ctx, entry.id, "原生记录已失效，本轮使用文本摘要");
+			}
+			return;
+		}
+		const marked = mark(messages, plan, branch);
+		if (!marked) return missed(ctx, plan.entry.id, "上下文已被调整，本轮使用文本摘要");
+		pending = { ...marked, session: ctx.sessionManager.getSessionId(), model: ctx.model.id, provider: ctx.model.provider };
+		return { messages: marked.messages };
 	});
 	pi.on("before_provider_request", async ({ payload }, ctx) => {
 		const marked = pending;
 		pending = undefined;
 		active = undefined;
 		last = undefined;
-		if (!record(payload) || !Array.isArray(payload.input) || (!marked && !supported(ctx.model))) return;
-		const auth = ctx.model && supported(ctx.model) && payload.model === ctx.model.id && payload.store === false && enabled(ctx.cwd)
-			? await identity(ctx).catch(() => undefined) : undefined;
-		const replacement = auth && marked && marked.plan.accountHash === auth.accountHash ? replace(payload.input, marked) : undefined;
-		if (replacement && marked) active = marked.plan.entry.id;
+		if (!record(payload) || !Array.isArray(payload.input)) return;
+		const auth = ctx.model && payload.model === ctx.model.id && payload.store === false
+			? await identity(ctx, mode(ctx)).catch(() => undefined) : undefined;
+		const replacement = auth && marked && marked.session === auth.session && marked.model === auth.model.id &&
+			marked.provider === auth.model.provider && marked.plan.accountHash === auth.accountHash && !summarized.has(auth.route)
+			? replace(payload.input, marked) : undefined;
+		if (replacement && marked && auth) active = { id: marked.plan.entry.id, key: auth.route + auth.accountHash, model: auth.model };
+		if (marked && !replacement) {
+			missed(ctx, marked.plan.entry.id, !auth || marked.plan.accountHash !== auth.accountHash
+				? "账号或网关已变化，本轮使用文本摘要" : "未能复用原生记录，本轮使用文本摘要");
+		}
 		if (!auth && !marked) return;
 		const input = replacement ?? (marked
 			? payload.input.filter(i => userText(i) !== marked.open && userText(i) !== marked.close)
@@ -270,7 +404,7 @@ export function installNativeCompaction(pi: ExtensionAPI, enabled: (cwd: string)
 		const request = { ...payload, input };
 		const leaf = ctx.sessionManager.getLeafId();
 		if (auth && leaf) {
-			last = { leaf, session: ctx.sessionManager.getSessionId(), model: auth.model.id,
+			last = { leaf, session: auth.session, route: auth.route,
 				accountHash: auth.accountHash, replayed: replacement ? marked?.plan.ids : undefined, payload: request };
 		}
 		return request;
@@ -279,17 +413,31 @@ export function installNativeCompaction(pi: ExtensionAPI, enabled: (cwd: string)
 	// A rejected checkpoint must not poison /resume. Only retry a clean pre-output rejection;
 	// never replay a tool, a partial response, a cancellation or a generic transport error.
 	pi.on("turn_end", (event, ctx) => {
-		const id = active;
+		const attempt = active;
 		active = undefined;
 		const m = event.message;
-		if (!id || ctx.signal?.aborted || m.role !== "assistant" || m.stopReason !== "error" || m.provider !== ctx.model?.provider ||
-			getLatestCompactionEntry(ctx.sessionManager.getBranch())?.id !== id) return;
+		if (!attempt || ctx.signal?.aborted || m.role !== "assistant" || m.provider !== attempt.model.provider ||
+			m.model !== attempt.model.id || m.api !== attempt.model.api) return;
+		const { id, key } = attempt;
+		const branch = ctx.sessionManager.getBranch();
+		if (getLatestCompactionEntry(branch)?.id !== id) return;
+		if (event.outcome === "completed" && (m.stopReason === "stop" || m.stopReason === "toolUse") &&
+			m.content.some(c => c.type === "toolCall" || (c.type === "text" && c.text.trim()))) {
+			states.delete(key);
+			observed = { id, message: "原生记录已复用" };
+			if (!replayOutcome(branch, id)) {
+				return { entries: [...event.entries, { type: "custom" as const, customType: reused, data: id }] };
+			}
+		}
+		if (m.stopReason !== "error") return;
 		const error = m.errorMessage ?? "";
 		if (!/compaction|encrypted[_ ]content/i.test(error) ||
 			// The last one is the gateway's: it has only another account left for this model.
 			!/invalid|unsupported|not supported|unknown|cannot be verified|could not be verified|decrypt|compacted natively by/i.test(error)) return;
-		if (ctx.hasUI) ctx.ui.notify("Codex 拒绝了压缩记录，已回退到文本摘要。", "warning");
-		const entries = [...event.entries, { type: "custom" as const, customType: invalidation, data: id }];
+		last = undefined;
+		states.set(key, "回放被拒绝，临时回退到文本摘要");
+		if (ctx.hasUI) ctx.ui.notify("原生压缩记录被拒绝，已回退到文本摘要。", "warning");
+		const entries = [...event.entries, { type: "custom" as const, customType: rejected, data: id }];
 		if (!m.content.length && !event.toolResults.length) {
 			entries.push({ type: "context_edit", targetId: event.messageEntryId, replacement: null });
 			retry = id;
@@ -303,23 +451,34 @@ export function installNativeCompaction(pi: ExtensionAPI, enabled: (cwd: string)
 			getLatestCompactionEntry(ctx.sessionManager.getBranch())?.id === id) return { continue: true };
 	});
 
-	return async (ctx: ExtensionContext, branch: SessionEntry[], baseline: CompactionResult, signal?: AbortSignal): Promise<CompactionResult> => {
+	const enhance = async (ctx: ExtensionContext, branch: SessionEntry[], baseline: CompactionResult, signal?: AbortSignal): Promise<CompactionResult> => {
 		const window = last;
-		if (!window || !supported(ctx.model) || summarizingGateways.has(window.accountHash) || window.session !== ctx.sessionManager.getSessionId() ||
-			!enabled(ctx.cwd) || signal?.aborted) return baseline;
+		const setting = mode(ctx);
+		if (signal?.aborted || !ctx.model || !supported(ctx.model, setting)) return baseline;
+		if (!window || window.session !== ctx.sessionManager.getSessionId()) {
+			const auth = await identity(ctx, setting).catch(() => undefined);
+			return auth ? textResult(baseline, "noRequest") : baseline;
+		}
+		const paused = summarized.get(window.route);
+		if (paused) return textResult(baseline, paused.reason);
+		const key = window.route + window.accountHash;
+		const warn = (message: string) => {
+			states.set(key, message);
+			if (ctx.hasUI) ctx.ui.notify(message, "warning");
+		};
 		try {
-			const auth = await identity(ctx);
-			if (!auth || window.model !== auth.model.id || window.accountHash !== auth.accountHash) return baseline;
+			const auth = await identity(ctx, setting);
+			if (!auth || window.route !== auth.route || window.accountHash !== auth.accountHash) return textResult(baseline, "changed");
 			const { model, accountHash, apiKey } = auth;
 			const at = branch.findIndex(e => e.id === window.leaf);
-			if (at < 0) return baseline;
+			if (at < 0) return textResult(baseline, "changed");
 			// Only the just-completed response and its tool results have not gone through
 			// the request hooks yet. Never unfilter a user message, an edit or an image.
 			const tail = branch.slice(at + 1);
-			if (tail.some(e => e.type !== "message" && e.type !== "custom" && e.type !== "label")) return baseline;
+			if (tail.some(e => e.type !== "message" && e.type !== "custom" && e.type !== "label")) return textResult(baseline, "changed");
 			const messages = tail.flatMap(e => e.type === "message" ? [e.message] : []);
 			if (messages.some(m => (m.role !== "assistant" && m.role !== "toolResult") ||
-				m.content.some(c => c.type === "image") || (m.role === "assistant" && (m.stopReason === "error" || m.stopReason === "aborted")))) return baseline;
+				m.content.some(c => c.type === "image") || (m.role === "assistant" && (m.stopReason === "error" || m.stopReason === "aborted")))) return textResult(baseline, "changed");
 			const projection = buildSessionProjection(branch);
 			const tools = getCurrentTools(convertToLlm(projection.messages));
 			const timeout = AbortSignal.timeout(90_000);
@@ -330,10 +489,12 @@ export function installNativeCompaction(pi: ExtensionAPI, enabled: (cwd: string)
 				apiKey, sessionId: window.session, transport: "sse", maxRetries: 0,
 				reasoning: thinking === "off" ? undefined : thinking,
 				signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-				headers: { "x-codex-beta-features": "remote_compaction_v2" },
+				headers: { ...auth.headers, "x-codex-beta-features": "remote_compaction_v2" },
+				fetch: (url, init) => fetch(url, { ...init, redirect: "error" }),
 				onPayload(payload, target) {
-					if (!record(payload) || !Array.isArray(payload.input) || !supported(target) ||
-						target.baseUrl !== model.baseUrl || payload.model !== model.id || payload.store !== false) throw Error("Unexpected Codex request");
+					if (!record(payload) || !Array.isArray(payload.input) || target.provider !== model.provider || target.api !== model.api ||
+						target.id !== model.id || target.baseUrl !== model.baseUrl || payload.model !== model.id || payload.store !== false ||
+						window.payload.model !== model.id || window.payload.store !== false) throw Error("Unexpected compaction target");
 					// Tools are needed to serialize grammar calls but already declared in the original window.
 					const delta = payload.input.filter(i => i.role !== "developer" && i.type !== "additional_tools");
 					return { ...window.payload, input: [...window.payload.input, ...delta, { type: "compaction_trigger" }] };
@@ -352,14 +513,22 @@ export function installNativeCompaction(pi: ExtensionAPI, enabled: (cwd: string)
 			if (signal?.aborted) return baseline;
 			const usage = addUsage(baseline.usage, response.usage);
 			if (response.stopReason !== "stop" || !completed || items.length !== 1) {
-				if (ctx.hasUI) ctx.ui.notify("Codex 原生压缩未完成，保留文本摘要。", "warning");
-				return { ...baseline, usage };
+				const error = response.errorMessage ?? "";
+				if (response.stopReason === "error" && /compaction_trigger|remote_compaction_v2/i.test(error) &&
+					/unsupported|not supported|unknown|unrecognized|not allowed/i.test(error)) {
+					const reason = "网关不支持原生压缩，本会话改用文本摘要";
+					summarized.set(window.route, { message: reason, reason: "unsupported" });
+					warn(reason);
+					return textResult({ ...baseline, usage }, "unsupported");
+				}
+				warn(fallback);
+				return textResult({ ...baseline, usage }, "failed");
 			}
-			// Without that setting magpie writes a plain summary of its own: Pi's says more.
-			if (gateway(model) && items[0].encrypted_content.startsWith("magpie")) {
-				summarizingGateways.add(accountHash);
-				if (ctx.hasUI) ctx.ui.notify("magpie 没有使用 Codex 原生压缩，保留文本摘要。开启：magpie provider set codex compaction=native", "warning");
-				return { ...baseline, usage };
+			if (model.api === "openai-responses" && items[0].encrypted_content.startsWith("magpie")) {
+				const message = magpieHint(model);
+				summarized.set(window.route, { message, reason: "gatewaySummary" });
+				warn(message);
+				return textResult({ ...baseline, usage }, "gatewaySummary");
 			}
 			const candidates = window.replayed ? branch : projection.entries.map(e => e.sourceEntry);
 			const users = selectUsers(candidates, window.payload.input, window.replayed);
@@ -367,12 +536,16 @@ export function installNativeCompaction(pi: ExtensionAPI, enabled: (cwd: string)
 				version: 2, provider: model.provider, model: model.id, accountHash, item: items[0], users,
 				contextHash: contextHash(branch, baseline.summary, baseline.firstKeptEntryId, items[0], model.id, accountHash, users),
 			};
+			states.delete(key);
 			return { ...baseline, usage,
 				details: { ...(record(baseline.details) ? baseline.details : {}), nativeCompaction: state } };
 		} catch {
-			return baseline;
+			if (signal?.aborted) return baseline;
+			warn(fallback);
+			return textResult(baseline, "failed");
 		} finally {
 			if (last === window) last = undefined;
 		}
 	};
+	return Object.assign(enhance, { status, reset });
 }
