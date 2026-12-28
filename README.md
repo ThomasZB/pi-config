@@ -307,9 +307,12 @@ extensions. Use a sandbox if you need filesystem isolation.
 
 - **Auto Mode command gate (`extensions/permission-gate.ts`, `/auto-mode`).** Routine commands skip
   model review. With Auto Mode enabled, a model evaluates potentially risky commands using the
-  working directory and recent user messages. Commands matching a high-risk rule always require
-  approval. When approval is required, Pi prompts in interactive sessions and blocks the command
-  without a UI.
+  working directory and recent user messages. The same review describes the command and explains
+  why it needs approval. If review is unavailable or incomplete, Pi shows the rule that matched and
+  what prevented a decision. High-risk rules always require manual approval and skip model review.
+  Long commands start folded at the matching line. Press Tab to inspect the full command, use ↑↓
+  or PgUp/PgDn to scroll, then Tab to return. Esc rejects. RPC clients get a full-command option.
+  Without a UI, Pi blocks commands that require confirmation.
 - **Protected paths (`extensions/protected-paths.ts`).** Blocks `write` and `edit` operations on
   `.git/`, `node_modules/`, `.env`, and `.env.*` (allowing `.env.example`, `.sample`, `.template`,
   `.dist`, and `.defaults`).

@@ -178,7 +178,7 @@ pi install git+https://github.com/ThomasZB/pi-config.git
 
 这些机制可以降低误操作风险。工具仍拥有当前账户的文件系统权限，`scout` 和 `reviewer` 都能调用 `bash`，其子进程还可能在未加载扩展的情况下运行。需要文件系统隔离时，请使用沙箱。
 
-- **Auto Mode 命令审核**（`extensions/permission-gate.ts`，`/auto-mode`）。常规命令跳过模型审核。开启 Auto Mode 后，模型会结合当前工作目录和近期用户消息审核潜在风险命令。命中高危规则的命令始终需要批准。需要批准时，Pi 在交互界面请求用户确认，缺少交互界面时直接阻止执行。
+- **Auto Mode 命令审核**（`extensions/permission-gate.ts`，`/auto-mode`）。常规命令跳过模型审核。开启后，模型结合工作目录和近期用户消息，在一次审核中给出命令用途和判断理由。审核未完成时，界面会显示命中的规则和具体原因。高危规则始终需要本人确认，跳过模型审核。长命令默认折叠，只预览触发审核的行。按 Tab 查看全文，用 ↑↓ 滚动或 PgUp/PgDn 翻页，再按 Tab 返回。Esc 拒绝执行。RPC 界面提供“查看完整命令”选项。没有交互界面时，需要确认的命令会被阻止。
 - **敏感路径写保护**（`extensions/protected-paths.ts`）。拦截对 `.git/`、`node_modules/`、`.env` 及 `.env.*` 的 `write` 和 `edit` 操作，允许 `.env.example`、`.env.sample`、`.env.template`、`.env.dist` 和 `.env.defaults`。
 - **规划模式**（`extensions/plan-mode/`，`/plan`、`Ctrl+Alt+P`、`--plan`）。禁用内置的 `write` 和 `edit`，用白名单过滤 `bash` 命令，子代理只能用 `scout`、`planner` 和 `reviewer`，保留其他已启用的工具。Pi 从最后一个 `Plan:` 段落提取编号步骤，通过 `[DONE:n]` 标记跟踪进度。用 `/plan-todos` 查看进度，详见[规划模式说明](../extensions/plan-mode/README.md)。
 
