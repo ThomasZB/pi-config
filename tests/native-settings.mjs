@@ -22,7 +22,7 @@ function fixture(t) {
 	const model = { provider: "magpie", api: "openai-responses", baseUrl: "http://127.0.0.1:3425/v1",
 		id: "office/codex/gpt-test", name: "测试模型", contextWindow: 200000 };
 	const ctx = {
-		cwd, model, hasUI: true, mode: "tui",
+		cwd, model, hasUI: true, mode: "tui", isProjectTrusted: () => true,
 		sessionManager: { getBranch: () => [], getSessionId: () => "session" },
 		getContextUsage: () => ({ tokens: 40000, contextWindow: model.contextWindow }),
 		modelRegistry: {
@@ -105,4 +105,21 @@ test("compaction settings preserve custom instructions, cancellation, image filt
 	writeFileSync(global, "{");
 	await assert.rejects(run("mode off"), /无法解析设置文件/);
 	assert.equal(readFileSync(global, "utf8"), "{");
+});
+
+test("an untrusted project's settings neither apply nor get written", async t => {
+	const { ctx, global, project, notes, run } = fixture(t);
+	writeFileSync(global, JSON.stringify({ autoCompact: "80%", compaction: { model: "mock/flash" } }));
+	const own = JSON.stringify({ autoCompact: "20%", compaction: { model: "elsewhere/reader" }, nativeCompaction: false });
+	writeFileSync(project, own);
+	await run("status");
+	assert.match(notes.at(-1), /20%[^]*elsewhere\/reader/);
+	ctx.isProjectTrusted = () => false;
+	await run("status");
+	assert.match(notes.at(-1), /80%[^]*mock\/flash/);
+	assert.doesNotMatch(notes.at(-1), /原生压缩已关闭/);
+	await run("-p 50%");
+	await run("-p mock/flash", "fast-model");
+	assert.match(notes.at(-1), /没有信任/);
+	assert.equal(readFileSync(project, "utf8"), own);
 });

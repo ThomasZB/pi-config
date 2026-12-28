@@ -146,7 +146,9 @@ Use `/smart-copy` to always open the picker, including when your terminal interc
 ### Adaptive compaction
 
 `extensions/compaction-model.ts` manages automatic compaction and summary quality without adding
-tool schemas or system-prompt rules to the main conversation:
+tool schemas or system-prompt rules to the main conversation. The part without commands is
+`extensions/compaction/auto.ts`, which a headless Pi can load by itself (`pi -e`). A project's
+`.pi/settings.json` counts only when Pi trusts the project:
 
 - **One settings panel.** Open `/autocompact` for global settings or `/autocompact -p` for this
   project. Set the automatic threshold, choose a compression method for the current model,

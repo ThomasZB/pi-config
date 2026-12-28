@@ -70,7 +70,7 @@ function fixture(t, nativeOutput = n => [checkpoint(n)]) {
 	return { dir, sm, requests, prefix, baseline };
 }
 
-function client(sm, requests, { selected = model, routed = selected, authBase, compactBase, id = account, enabled = true, researchFirst = false, reasoning } = {}) {
+function client(sm, requests, { selected = model, routed = selected, authBase, compactBase, id = account, mode = "auto", researchFirst = false, reasoning } = {}) {
 	const hooks = {}, notes = {}, warnings = [];
 	const apiKey = token(id);
 	const ctx = {
@@ -86,7 +86,7 @@ function client(sm, requests, { selected = model, routed = selected, authBase, c
 	};
 	const enhance = installNativeCompaction({
 		on: (name, fn) => { hooks[name] = fn; }, getThinkingLevel: () => "off",
-	}, typeof enabled === "function" ? enabled : () => enabled);
+	}, typeof mode === "function" ? mode : () => mode);
 	research({ on: (name, fn) => { notes[name] = fn; }, registerTool() {} });
 	hooks.session_start?.({}, ctx);
 
@@ -239,7 +239,7 @@ async function assertTextFallback(pi) {
 test("model, account and settings gate replay without destroying the portable summary or checkpoint", async t => {
 	const { sm, requests, baseline } = fixture(t);
 	const pi = client(sm, requests);
-	const off = client(sm, requests, { enabled: false });
+	const off = client(sm, requests, { mode: "off" });
 	const proxy = client(sm, requests, { selected: { ...model, baseUrl: "https://example.invalid/backend-api" } });
 	assert.deepEqual(await off.enhance(baseline), baseline);
 	assert.deepEqual(await proxy.enhance(baseline), baseline);
@@ -391,7 +391,7 @@ const nested = { ...gatewayModel, id: `lab-edge_2/codex/${model.id}` };
 
 test("nested Codex routes require one Magpie provider on loopback and validate a real reply", async t => {
 	const { sm, requests, baseline } = fixture(t);
-	const pi = client(sm, requests, { selected: nested, enabled: "auto" });
+	const pi = client(sm, requests, { selected: nested });
 	assert.match(await pi.status(), /原生压缩待验证/);
 	assert.equal(requests.length, 0);
 	await pi.compact(baseline);
@@ -416,13 +416,8 @@ test("nested Codex routes require one Magpie provider on loopback and validate a
 test("prefer opts a single Responses model into HTTPS or loopback and binds replay to its effective account and destination", async t => {
 	const { sm, requests, baseline } = fixture(t);
 	const selected = { ...gatewayModel, provider: "custom", id: "my-model", baseUrl: "https://example.invalid/v1" };
-	let setting = true;
-	const enabled = (cwd, route) => {
-		assert.equal(cwd, sm.getCwd());
-		assert.equal(route, selected);
-		return setting;
-	};
-	const pi = client(sm, requests, { selected, enabled });
+	let setting = "auto";
+	const pi = client(sm, requests, { selected, mode: () => setting });
 	assert.match(await pi.status(), /使用文本摘要/);
 	setting = "prefer";
 	await pi.compact(baseline);
@@ -433,17 +428,17 @@ test("prefer opts a single Responses model into HTTPS or loopback and binds repl
 	assert.match(await pi.status(), /关闭/);
 	await assertTextFallback(pi);
 	for (const change of [{ id: "other-account" }, { authBase: "https://other.invalid/v1" }, { authBase: "http://[::1]:7890/v1" }]) {
-		const alt = client(sm, requests, { selected, enabled: "prefer", ...change });
+		const alt = client(sm, requests, { selected, mode: "prefer", ...change });
 		assert.match(await alt.status(), /账号或网关已变化.*文本摘要/);
 		await assertTextFallback(alt);
 	}
 	for (const baseUrl of ["http://example.invalid/v1", "http://localhost@example.invalid/v1", "https://user@example.invalid/v1", "invalid"]) {
-		assert.match(await client(sm, requests, { selected: { ...selected, baseUrl }, enabled: "prefer" }).status(), /使用文本摘要/);
+		assert.match(await client(sm, requests, { selected: { ...selected, baseUrl }, mode: "prefer" }).status(), /使用文本摘要/);
 	}
-	const insecure = client(sm, requests, { selected, enabled: "prefer", authBase: "http://example.invalid/v1" });
+	const insecure = client(sm, requests, { selected, mode: "prefer", authBase: "http://example.invalid/v1" });
 	await assertTextFallback(insecure);
 	assert.equal(await insecure.enhance(baseline), baseline);
-	const switched = client(sm, requests, { selected, enabled: "prefer", compactBase: "https://other.invalid/v1" });
+	const switched = client(sm, requests, { selected, mode: "prefer", compactBase: "https://other.invalid/v1" });
 	await switched.request();
 	const before = requests.length;
 	await switched.enhance(baseline);

@@ -276,7 +276,7 @@ interface Window {
 	payload: Record<string, unknown> & { input: unknown[] };
 }
 
-export function installNativeCompaction(pi: ExtensionAPI, enabled: (cwd: string, model: Route) => boolean | Mode) {
+export function installNativeCompaction(pi: ExtensionAPI, policy: (ctx: ExtensionContext) => Mode) {
 	let pending: (Marked & { session: string; model: string; provider: string }) | undefined;
 	let last: Window | undefined;
 	let active: { id: string; key: string; model: Route } | undefined;
@@ -288,9 +288,7 @@ export function installNativeCompaction(pi: ExtensionAPI, enabled: (cwd: string,
 	const waiting = "已生成，待复用";
 	const fallback = "原生压缩未完成，临时回退到文本摘要";
 	function mode(ctx: ExtensionContext): Mode {
-		if (!ctx.model) return "off";
-		const value = enabled(ctx.cwd, ctx.model);
-		return value === true ? "auto" : value === false ? "off" : value;
+		return ctx.model ? policy(ctx) : "off";
 	}
 	function recordStatus(ctx: ExtensionContext, branch: SessionEntry[], setting: Mode) {
 		const entry = getLatestCompactionEntry(branch);

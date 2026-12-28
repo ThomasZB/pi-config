@@ -97,7 +97,7 @@ pi install git+https://github.com/ThomasZB/pi-config.git
 
 ### 自适应压缩
 
-`extensions/compaction-model.ts` 负责自动压缩触发策略与摘要质量控制，不向主对话注入任何额外的工具定义或系统提示词规则：
+`extensions/compaction-model.ts` 负责自动压缩触发策略与摘要质量控制，不向主对话注入任何额外的工具定义或系统提示词规则。不含命令的部分在 `extensions/compaction/auto.ts`，无界面的 Pi 可以用 `pi -e` 单独加载。项目的 `.pi/settings.json` 只有在 Pi 信任该项目时才生效：
 
 - **压缩设置**。输入 `/autocompact` 打开全局设置，`/autocompact -p` 打开项目设置。可调整触发阈值、当前模型的压缩方式、文本摘要模型（`compaction.model`），也可立即压缩。手动 `/compact` 共用压缩方式和摘要模型。关闭自动压缩后仍可手动压缩。通过 `/autocompact status` 查看实际生效的设置，区分待验证、已生成和已复用。打开面板不会发送模型探测请求。
 - 百分比优先阈值：`/autocompact` 支持按百分比配置（如 `80%`），会随当前激活模型的 `contextWindow` 自动缩放（200K 模型在 160K 触发，1M 模型在 800K 触发）。若使用固定 token 数（如 `160k`），也会自动限制不超过当前窗口的 80%，避免切到小窗口模型时来不及压缩。
