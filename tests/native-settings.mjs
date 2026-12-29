@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -53,11 +54,12 @@ function fixture(t) {
 			},
 		},
 	};
-	compaction({ registerFlag() {}, on() {}, getFlag: () => undefined,
+	const events = new EventEmitter();
+	compaction({ events, registerFlag() {}, on() {}, getFlag: () => undefined,
 		registerCommand: (name, spec) => { commands[name] = spec; } });
 	const run = (args = "", name = "autocompact") => commands[name].handler(args, ctx);
 	const settings = file => JSON.parse(readFileSync(file, "utf8"));
-	return { ctx, global, project, notes, inputs, panels, calls, run, settings };
+	return { ctx, events, global, project, notes, inputs, panels, calls, run, settings };
 }
 
 test("compaction dashboard shares manual settings, supports keyboard navigation and preserves scopes", async t => {
@@ -165,4 +167,24 @@ test("context, recall and auto-mode respect the current project's trust decision
 		await commands["auto-mode"].handler("status", ctx);
 		assert.match(notes.at(-1), trusted ? /已开启.*local\/other/ : /已关闭.*global\/reviewer/);
 	}
+});
+
+test("the footer colours the context by a threshold changed with /autocompact at once", async t => {
+	const { ctx, events, global, run } = fixture(t);
+	writeFileSync(global, JSON.stringify({ autoCompact: "80%" }));
+	const hooks = {};
+	let factory;
+	prettyFooter({ events, on: (name, fn) => { hooks[name] = fn; }, registerCommand() {}, getFlag() {}, getThinkingLevel: () => "off" });
+	ctx.ui.setFooter = value => { factory = value; };
+	ctx.getContextUsage = () => ({ tokens: 80000, percent: 40, contextWindow: 200000 });
+	Object.assign(ctx.sessionManager, { getCwd: () => ctx.cwd, getSessionName() {}, getLeafId() {}, getEntries: () => [] });
+	await hooks.session_start({}, ctx);
+	const footer = factory({}, { fg: (color, text) => `<${color}>${text}`, bold: String }, { onBranchChange() {}, getGitBranch() {},
+		getExtensionStatuses: () => new Map(), getAvailableProviderCount: () => 1 });
+	const colour = () => /<(\w+)>40%/.exec(footer.render(100)[1])[1];
+	assert.equal(colour(), "accent");
+	await run("45%");
+	assert.equal(colour(), "warning");
+	await run("80%");
+	assert.equal(colour(), "accent");
 });

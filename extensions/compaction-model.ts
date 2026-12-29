@@ -401,6 +401,7 @@ export default function compactionModelExtension(pi: ExtensionAPI): void {
 		await updateJsonSettings(targetPath, saveValue);
 		// Reset anti-loop guard so a newly lowered threshold can trigger on next turn
 		rearm();
+		pi.events?.emit("pi-config:autocompact", undefined);
 
 		const usage = ctx.getContextUsage();
 		const contextWindow = usage?.contextWindow ?? ctx.model?.contextWindow ?? 200_000;

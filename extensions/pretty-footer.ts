@@ -484,6 +484,9 @@ export default function prettyFooterExtension(pi: ExtensionAPI) {
 		return cachedStats;
 	}
 
+	let thresholdChanges = 0;
+	pi.events?.on("pi-config:autocompact", () => { thresholdChanges++; });
+
 	function createFooterComponent(ctx: ExtensionContext, tui: TUI, theme: Theme, footerData: ReadonlyFooterDataProvider) {
 		const unsubBranch = footerData.onBranchChange(() => tui.requestRender());
 		let compactKey = "";
@@ -544,8 +547,8 @@ export default function prettyFooterExtension(pi: ExtensionAPI) {
 						? Math.round((contextPercent / 100) * contextWindow)
 						: null);
 
-				// Read compaction settings once per model, never once per animation frame.
-				const key = JSON.stringify([cwd, model?.provider, id, contextWindow]);
+				// Read compaction settings once per model and change, never once per animation frame.
+				const key = JSON.stringify([cwd, model?.provider, id, contextWindow, thresholdChanges]);
 				if (key !== compactKey) {
 					const rule = resolveAutoCompactConfig(pi, ctx, contextWindow);
 					threshold = rule.enabled ? rule.triggerTokens : contextWindow;
