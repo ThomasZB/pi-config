@@ -479,7 +479,7 @@ export function installNativeCompaction(pi: ExtensionAPI, policy: (ctx: Extensio
 				m.content.some(c => c.type === "image") || (m.role === "assistant" && (m.stopReason === "error" || m.stopReason === "aborted")))) return textResult(baseline, "changed");
 			const projection = buildSessionProjection(branch);
 			const tools = getCurrentTools(convertToLlm(projection.messages));
-			const timeout = AbortSignal.timeout(90_000);
+			const timeout = AbortSignal.timeout(180_000);
 			const items: Item[] = [];
 			let completed = false;
 			const thinking = pi.getThinkingLevel();
