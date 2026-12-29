@@ -906,7 +906,7 @@ export default function (pi: ExtensionAPI) {
 		async execute(_toolCallId, params, signal, onUpdate, ctx) {
 			const agentScope: AgentScope = params.agentScope ?? "user";
 			const dispatchDefaults: DispatchDefaults = {
-				projectSettings: readJsonSettings(path.join(ctx.cwd, ".pi", "settings.json")),
+				projectSettings: ctx.isProjectTrusted() ? readJsonSettings(path.join(ctx.cwd, ".pi", "settings.json")) : undefined,
 				globalSettings: readJsonSettings(path.join(getAgentDir(), "settings.json")),
 				appendUsage: (record) => pi.appendUsage(record),
 				model: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,

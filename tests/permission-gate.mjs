@@ -19,7 +19,7 @@ async function check(command, { mode = "rpc", auto = true, response = reply(JSON
 	let reviews = 0;
 	const model = { provider: "fixture", id: "reviewer" };
 	const ctx = {
-		cwd: process.cwd(), mode, hasUI: mode === "rpc", model,
+		cwd: process.cwd(), mode, hasUI: mode === "rpc", model, isProjectTrusted: () => false,
 		sessionManager: { getBranch: () => [{ type: "message", message: { role: "user", content: "清理临时构建目录" } }] },
 		modelRegistry: {
 			getAvailable: () => [model], getAll: () => [model], find: () => model,

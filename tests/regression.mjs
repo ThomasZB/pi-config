@@ -95,7 +95,7 @@ test("read deduplication follows Pi's handling of @ and spaces in file names", a
 		] } },
 		{ id: "b", type: "message", message: { role: "toolResult", toolCallId: "first", toolName: "read", content } },
 	];
-	const ctx = { cwd: process.cwd(), sessionManager: {
+	const ctx = { isProjectTrusted: () => false, cwd: process.cwd(), sessionManager: {
 		getBranch: () => branch, getSessionId: () => "paths", getSessionFile: noop,
 	} };
 	const read = path => hooks.tool_result({ toolName: "read", toolCallId: "next", input: { path }, content }, ctx);
@@ -121,7 +121,7 @@ test("native compaction never deduplicates a read or recall against the text-onl
 			message: { role: "toolResult", toolCallId: i ? "recall" : "file", toolName, content } })),
 		{ id: "c", type: "compaction", firstKeptEntryId: "a", summary: "summary", details: { nativeCompaction: { provider: "demo", model: "source" } } },
 	];
-	const ctx = { cwd: process.cwd(), model: { provider: "demo", id: "source" }, sessionManager: { getBranch: () => branch, getSessionId: () => "native", getSessionFile: noop } };
+	const ctx = { isProjectTrusted: () => false, cwd: process.cwd(), model: { provider: "demo", id: "source" }, sessionManager: { getBranch: () => branch, getSessionId: () => "native", getSessionFile: noop } };
 	const read = () => hooks.tool_result({ toolName: "read", toolCallId: "new", input: { path: "a.ts" }, content }, ctx);
 	const recall = params => tool.execute("new", params, undefined, undefined, ctx);
 	assert.equal(await read(), undefined);
@@ -256,7 +256,7 @@ test("recall text goes into prompt sections and never replaces the prompt", asyn
 		{ type: "message", id: "u2", parentId: "u1", timestamp: new Date(1).toISOString(), message: { role: "user", content: "kept question" } },
 		{ type: "compaction", id: "c1", parentId: "u2", timestamp: new Date(2).toISOString(), summary: "s", firstKeptEntryId: "u2", tokensBefore: 1 },
 	];
-	const ctx = { cwd: mkdtempSync(resolve("recall-")), sessionManager: {
+	const ctx = { isProjectTrusted: () => false, cwd: mkdtempSync(resolve("recall-")), sessionManager: {
 		getBranch: () => entries, getEntries: () => entries, getSessionId: () => "s1", getSessionFile: () => undefined,
 		getSessionDir: () => mkdtempSync(resolve("sessions-")), getLeafId: () => "c1" } };
 	const sections = { other: "kept", compacted_history_recall: "stale", project_session_continuity: "stale" };
@@ -300,7 +300,7 @@ async function dispatch(t, params, limits = {}, update, projectAgents = {}) {
 		writeFileSync(resolve(cwd, ".pi/agents", name + ".md"), `---\nname: ${name}\ndescription: Test agent\n${config}\n---\nTest`);
 	}
 	writeFileSync(resolve(cwd, ".pi/settings.json"), JSON.stringify({ fastModel: "test/fast", subagent: { scout: limits } }));
-	const ctx = { cwd, hasUI: false, model: { id: "parent", provider: "test" }, thinkingLevel: "high",
+	const ctx = { isProjectTrusted: () => true, cwd, hasUI: false, model: { id: "parent", provider: "test" }, thinkingLevel: "high",
 		modelRegistry: { getAvailable: () => [], getAll: () => [],
 			find: (provider, id) => provider === "test" && id === "fast" ? { provider, id } : undefined,
 			getApiKeyAndHeaders: async () => ({ ok: true }) } };
@@ -346,7 +346,7 @@ test("parallel loop termination preserves partial text, child usage and worker s
 	const { hooks } = register(prettyFooter);
 	let factory;
 	const entries = [{ type: "message", message: { role: "assistant", usage: records[0].usage } }, ...records.map(r => ({ type: "usage", ...r }))];
-	const ctx = { hasUI: true, ui: { setFooter: f => { factory = f; } }, getContextUsage: noop,
+	const ctx = { isProjectTrusted: () => false, hasUI: true, ui: { setFooter: f => { factory = f; } }, getContextUsage: noop,
 		sessionManager: { getSessionId: noop, getLeafId: noop, getEntries: () => entries, getCwd: () => "/", getSessionName: noop } };
 	await hooks.session_start({}, ctx);
 	const footer = factory({}, theme, { onBranchChange: noop, getGitBranch: noop, getExtensionStatuses: () => new Map(), getAvailableProviderCount: () => 1 });
@@ -471,7 +471,7 @@ test("Codex quota uses reported windows, not fixed primary/secondary labels", as
 	let factory, note;
 	const reset_at = Math.floor(Date.now() / 1000) + 3600;
 	const model = { provider: "openai-codex", id: "test", contextWindow: 272000 };
-	const ctx = { model, hasUI: true, getContextUsage: noop,
+	const ctx = { model, isProjectTrusted: () => false, hasUI: true, getContextUsage: noop,
 		ui: { setFooter: f => { factory = f; }, notify: msg => { note = msg; } },
 		sessionManager: { getSessionId: noop, getLeafId: noop, getEntries: () => [], getCwd: () => "/test", getSessionName: noop },
 		modelRegistry: { isUsingOAuth: () => true, getApiKeyAndHeaders: async () => ({ ok: true,
@@ -508,7 +508,7 @@ test("footer budgets for the project, model and context before optional labels",
 	const { hooks } = register(prettyFooter, { getThinkingLevel: () => "medium", getFlag: () => "75%" });
 	let factory;
 	const ctx = {
-		hasUI: true, ui: { setFooter: f => { factory = f; } },
+		isProjectTrusted: () => false, hasUI: true, ui: { setFooter: f => { factory = f; } },
 		model: { provider: "provider", id: "vendor/model-1", reasoning: true, contextWindow: 200000 },
 		getContextUsage: () => ({ contextWindow: 200000, tokens: 144000, percent: 72 }),
 		sessionManager: { getSessionId: noop, getLeafId: noop, getEntries: () => [],
@@ -540,7 +540,7 @@ test("footer avoids copying history on cache hits when Pi exposes the entry coun
 	let factory, copies = 0;
 	const entries = [];
 	const ctx = {
-		hasUI: true, ui: { setFooter: fn => { factory = fn; } }, getContextUsage: noop,
+		isProjectTrusted: () => false, hasUI: true, ui: { setFooter: fn => { factory = fn; } }, getContextUsage: noop,
 		sessionManager: { getCwd: process.cwd, getSessionName: noop, getLeafId: () => "leaf", getSessionId: () => "test",
 			getEntryCount: () => entries.length, getEntries: () => { copies++; return entries.slice(); } },
 	};

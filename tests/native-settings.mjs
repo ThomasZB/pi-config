@@ -5,6 +5,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import compaction from "./extensions/compaction-model.ts";
+import prettyFooter from "./extensions/pretty-footer.ts";
+import sessionRecall from "./extensions/session-recall.ts";
+import permissionGate from "./extensions/permission-gate.ts";
 
 function fixture(t) {
 	const dir = mkdtempSync(join(tmpdir(), "pi-compaction-menu-"));
@@ -122,4 +125,44 @@ test("an untrusted project's settings neither apply nor get written", async t =>
 	await run("-p mock/flash", "fast-model");
 	assert.match(notes.at(-1), /没有信任/);
 	assert.equal(readFileSync(project, "utf8"), own);
+});
+
+test("resetting the fast model only writes trusted settings", async t => {
+	const { ctx, global, project, settings, run } = fixture(t);
+	const own = JSON.stringify({ fastModel: "local/model", autoCompact: "20%" });
+	writeFileSync(global, JSON.stringify({ fastModel: "mock/flash" }));
+	writeFileSync(project, own);
+	ctx.isProjectTrusted = () => false;
+	await run("reset", "fast-model");
+	assert.equal(settings(global).fastModel, undefined);
+	assert.equal(readFileSync(project, "utf8"), own);
+	ctx.isProjectTrusted = () => true;
+	await run("off", "fast-model");
+	assert.deepEqual(settings(project), { autoCompact: "20%" });
+});
+
+test("context, recall and auto-mode respect the current project's trust decision", async t => {
+	const { ctx, global, project, notes } = fixture(t);
+	const commands = {};
+	const pi = { on() {}, registerCommand: (name, spec) => { commands[name] = spec; },
+		registerTool() {}, getFlag() {}, getAllTools: () => [], getActiveTools: () => [] };
+	for (const extension of [prettyFooter, sessionRecall, permissionGate]) extension(pi);
+	ctx.mode = "rpc";
+	ctx.getSystemPrompt = () => "";
+	Object.assign(ctx.sessionManager, { getEntries: () => [], getLeafId() {}, buildSessionProjection: () => ({ entries: [] }) });
+	Object.assign(ctx.modelRegistry, { hasConfiguredAuth: () => true, getAll: () => [], find: (provider, id) => ({ provider, id }) });
+	delete process.env.PI_AUTO_MODE;
+	delete process.env.PI_CACHE_TTL_MINUTES;
+	writeFileSync(global, JSON.stringify({ autoCompact: "180k", fastModel: "global/reviewer", autoMode: false }));
+	writeFileSync(project, JSON.stringify({ autoCompact: "20%", fastModel: "local/other", autoMode: true,
+		microCompaction: { smartSelection: false } }));
+	for (const trusted of [false, true]) {
+		ctx.isProjectTrusted = () => trusted;
+		await commands.context.handler("", ctx);
+		assert.match(notes.at(-1).split("\n").find(s => s.includes("Autocompact Buffer")), trusted ? /阈值 20%.*40k/ : /阈值 160k/);
+		await commands.recall.handler("smart", ctx);
+		assert.match(notes.at(-1), trusted ? /关闭.*local\/other/ : /开启.*global\/reviewer/);
+		await commands["auto-mode"].handler("status", ctx);
+		assert.match(notes.at(-1), trusted ? /已开启.*local\/other/ : /已关闭.*global\/reviewer/);
+	}
 });

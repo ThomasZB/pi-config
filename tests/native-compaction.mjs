@@ -74,7 +74,7 @@ function client(sm, requests, { selected = model, routed = selected, authBase, c
 	const hooks = {}, notes = {}, warnings = [];
 	const apiKey = token(id);
 	const ctx = {
-		cwd: sm.getCwd(), sessionManager: sm, model: selected,
+		cwd: sm.getCwd(), isProjectTrusted: () => false, sessionManager: sm, model: selected,
 		hasUI: true, ui: { notify: message => warnings.push(message) },
 		modelRegistry: {
 			getApiKeyAndHeaders: async () => ({ ok: true, apiKey, baseUrl: authBase }),

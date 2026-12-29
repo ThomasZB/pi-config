@@ -228,8 +228,12 @@ async function updateSettingsFile(
 	});
 }
 
-function resolveMicroCompactionConfig(cwd: string): MicroCompactionConfig {
-	const projectSettings = readSettingsFile(path.join(cwd, ".pi", "settings.json"));
+function readProjectSettings(ctx: ExtensionContext) {
+	return ctx.isProjectTrusted() ? readSettingsFile(path.join(ctx.cwd, ".pi", "settings.json")) : undefined;
+}
+
+function resolveMicroCompactionConfig(ctx: ExtensionContext): MicroCompactionConfig {
+	const projectSettings = readProjectSettings(ctx);
 	const globalSettings = readSettingsFile(path.join(getAgentDir(), "settings.json"));
 
 	const pMc = projectSettings?.microCompaction ?? {};
@@ -778,7 +782,7 @@ function resolveFastJudgeModel(
 	ctx: ExtensionContext,
 	config: MicroCompactionConfig,
 ): Model<Api> | undefined {
-	const projectSettings = readSettingsFile(path.join(ctx.cwd, ".pi", "settings.json"));
+	const projectSettings = readProjectSettings(ctx);
 	const globalSettings = readSettingsFile(path.join(getAgentDir(), "settings.json"));
 
 	const rawFlagFast = pi.getFlag("fast-model");
@@ -2243,7 +2247,7 @@ export default function sessionRecallExtension(pi: ExtensionAPI): void {
 	//     external file modification by the user immediately passes through in full.
 	pi.on("tool_result", async (event, ctx) => {
 		if (event.toolName !== "read" || event.isError || event.parentToolCallId) return;
-		const mcConfig = resolveMicroCompactionConfig(ctx.cwd);
+		const mcConfig = resolveMicroCompactionConfig(ctx);
 		if (!mcConfig.deduplicateReads) return;
 
 		if (Array.isArray(event.content) && event.content.some((c: any) => c?.type === "image")) {
@@ -2301,7 +2305,7 @@ export default function sessionRecallExtension(pi: ExtensionAPI): void {
 	pi.on("context", async (event, ctx) => {
 		const branch = ctx.sessionManager.getBranch();
 		ensureHydratedFromBranch(branch, ctx.sessionManager.getSessionId());
-		const mcConfig = resolveMicroCompactionConfig(ctx.cwd);
+		const mcConfig = resolveMicroCompactionConfig(ctx);
 
 		let latestUserEntry: SessionEntry | undefined;
 		for (let i = branch.length - 1; i >= 0; i--) {
@@ -2464,7 +2468,7 @@ export default function sessionRecallExtension(pi: ExtensionAPI): void {
 			const raw = args.trim();
 			const lower = raw.toLowerCase();
 			const globalSettingsPath = path.join(getAgentDir(), "settings.json");
-			const config = resolveMicroCompactionConfig(ctx.cwd);
+			const config = resolveMicroCompactionConfig(ctx);
 
 			// `/recall smart [on|off]`
 			if (lower === "smart" || lower.startsWith("smart ")) {

@@ -65,11 +65,15 @@ function readJsonSettings(filePath: string): RawSettings | undefined {
 	}
 }
 
-function isAutoModeEnabled(cwd: string): boolean {
+function readProjectSettings(ctx: ExtensionContext) {
+	return ctx.isProjectTrusted() ? readJsonSettings(path.join(ctx.cwd, ".pi", "settings.json")) : undefined;
+}
+
+function isAutoModeEnabled(ctx: ExtensionContext): boolean {
 	if (process.env.PI_AUTO_MODE === "0" || process.env.PI_AUTO_MODE === "false") return false;
 	if (process.env.PI_AUTO_MODE === "1" || process.env.PI_AUTO_MODE === "true") return true;
 
-	const projectSettings = readJsonSettings(path.join(cwd, ".pi", "settings.json"));
+	const projectSettings = readProjectSettings(ctx);
 	const globalSettings = readJsonSettings(path.join(getAgentDir(), "settings.json"));
 
 	for (const settings of [projectSettings, globalSettings]) {
@@ -150,7 +154,7 @@ function findCandidateModel(ctx: ExtensionContext, spec: string): Model<Api> | u
 }
 
 async function resolveClassifierModel(ctx: ExtensionContext): Promise<Model<Api> | undefined> {
-	const projectSettings = readJsonSettings(path.join(ctx.cwd, ".pi", "settings.json"));
+	const projectSettings = readProjectSettings(ctx);
 	const globalSettings = readJsonSettings(path.join(getAgentDir(), "settings.json"));
 
 	const candidates = [
@@ -298,7 +302,7 @@ export default function permissionGateExtension(pi: ExtensionAPI) {
 		let review: Review;
 		if (hard) {
 			review = { decision: "ASK", reason: "命中高危规则，此操作始终需要你本人确认" };
-		} else if (!isAutoModeEnabled(ctx.cwd)) {
+		} else if (!isAutoModeEnabled(ctx)) {
 			review = { decision: "ASK", reason: "Auto Mode 已关闭，敏感命令需要手动确认" };
 		} else {
 			review = await classifyCommand(ctx, command);
@@ -362,7 +366,7 @@ export default function permissionGateExtension(pi: ExtensionAPI) {
 				return;
 			}
 
-			const enabled = isAutoModeEnabled(ctx.cwd);
+			const enabled = isAutoModeEnabled(ctx);
 			const model = await resolveClassifierModel(ctx);
 			const modelStr = model ? `${model.provider}/${model.id}` : "未找到可用模型";
 			ctx.ui.notify(

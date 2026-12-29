@@ -240,7 +240,7 @@ export default function compactionModelExtension(pi: ExtensionAPI): void {
 		// 2. Reset / turn off
 		if (rawArgs === "off" || rawArgs === "default" || rawArgs === "clear" || rawArgs === "reset") {
 			await updateJsonSettings(globalSettingsPath, clearFastModelSettings);
-			if (fs.existsSync(projectSettingsPath)) {
+			if (ctx.isProjectTrusted() && fs.existsSync(projectSettingsPath)) {
 				await updateJsonSettings(projectSettingsPath, clearFastModelSettings);
 			}
 			ctx.ui.notify("已恢复默认轻量模型，单独设置的摘要模型保持不变", "info");

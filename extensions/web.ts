@@ -392,8 +392,9 @@ export default function webExtension(pi: ExtensionAPI): void {
 			const count = Math.max(1, Math.min(50, Math.round(params.count ?? 8)));
 			const needContent = Boolean(params.need_content);
 
-			const { key: deepseekKey, envName: deepseekEnvName } = resolveApiKey("DEEPSEEK_API_KEY", ctx.cwd);
-			const { key: tavilyKey } = resolveApiKey("TAVILY_API_KEY", ctx.cwd);
+			const project = ctx.isProjectTrusted() ? ctx.cwd : undefined;
+			const { key: deepseekKey, envName: deepseekEnvName } = resolveApiKey("DEEPSEEK_API_KEY", project);
+			const { key: tavilyKey } = resolveApiKey("TAVILY_API_KEY", project);
 
 			if (!deepseekKey && !tavilyKey) {
 				return {
@@ -628,7 +629,7 @@ export default function webExtension(pi: ExtensionAPI): void {
 			}
 
 			const maxChars = Math.max(1000, Math.min(200000, params.max_chars ?? 30000));
-			const { key: deepseekKey } = resolveApiKey("DEEPSEEK_API_KEY", ctx.cwd);
+			const { key: deepseekKey } = resolveApiKey("DEEPSEEK_API_KEY", ctx.isProjectTrusted() ? ctx.cwd : undefined);
 
 			// 1. Try DeepSeek Fetch API first when key is present and URL is not localhost/127.0.0.1
 			const isLocalUrl = /^https?:\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?::|\/|$)/i.test(url);
