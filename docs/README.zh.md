@@ -101,7 +101,7 @@ pi install git+https://github.com/ThomasZB/pi-config.git
 
 - **压缩设置**。输入 `/autocompact` 打开全局设置，`/autocompact -p` 打开项目设置。可调整触发阈值、当前模型的压缩方式、文本摘要模型（`compaction.model`），也可立即压缩。手动 `/compact` 共用压缩方式和摘要模型。关闭自动压缩后仍可手动压缩。通过 `/autocompact status` 查看实际生效的设置，区分待验证、已生成和已复用。打开面板不会发送模型探测请求。
 - 百分比优先阈值：`/autocompact` 支持按百分比配置（如 `80%`），会随当前激活模型的 `contextWindow` 自动缩放（200K 模型在 160K 触发，1M 模型在 800K 触发）。若使用固定 token 数（如 `160k`），也会自动限制不超过当前窗口的 80%，避免切到小窗口模型时来不及压缩。
-- 回合边界触发：在 `turn_end` 边界通过 `CompactionEntryDraft` 触发压缩（并以 `agent_settled` 兜底），不会在多步工具循环执行到一半时强行中断。同时拦截 `session_before_compact`，让 `/autocompact off` 和自定义阈值即时生效。
+- 回合边界触发：在 `turn_end` 边界通过 `CompactionEntryDraft` 触发压缩（并以 `agent_settled` 兜底），不会在多步工具循环执行到一半时强行中断。同时拦截 `session_before_compact`，让 `/autocompact off` 和自定义阈值即时生效。轮内压缩时，如果可回退到会话模型，自定义摘要模型或思考档位生成整份文本摘要共用 5 分钟。超时后丢弃未完成的摘要，由会话模型按同一切点重写。
 - 尾部保留与防抖：压缩时保留的近期对话长度会根据「阈值扣掉系统提示词、工具定义和摘要后剩下的空间」来定，若预估仍偏大则逐次减半，确保压缩后明显落回阈值以下；如果只是最后一步的工具返回把上下文顶过阈值，回合中压缩会多等一步再切；一次压缩完成后，下次压缩会等上下文重新增长后再触发（除非能释放出不少于上次的空间）。
 - 结构化状态摘要：为 `/compact`、自动压缩和 `/tree` 分支摘要注入状态保真约束，要求区分已验证事实与未验证猜测、保留修改的验证状态、记录已排除的错误路径，并保留回溯指针。
 - **Codex 原生压缩**。自动模式识别直连 `openai-codex`，以及本机 Magpie 的 `codex/<模型>` 和 `<提供商>/codex/<模型>`。每层 Magpie 都需开启原生转发。例如，本机通过名为 `office` 的远端网关访问 Codex，本机执行 `magpie provider set office compaction=native`，提供 Codex 的网关执行 `magpie provider set codex compaction=native`。如果 Magpie 返回自生成的摘要，插件会保留 Pi 摘要，本会话内暂停重试这条路由。修改网关后可重新选择压缩方式再试。
