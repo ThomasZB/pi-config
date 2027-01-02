@@ -191,17 +191,25 @@ export default function autoCompaction(pi: ExtensionAPI) {
 		try {
 			let result: Awaited<ReturnType<typeof compact>>;
 			try {
+				// One deadline across both halves of a split turn, only when we can retry on the session model.
+				let primarySignal = ctx.signal;
+				if (target.usesCustomTarget && ctx.model) {
+					const deadline = AbortSignal.timeout(300_000);
+					primarySignal = ctx.signal ? AbortSignal.any([ctx.signal, deadline]) : deadline;
+				}
 				result = await compact(
 					plan.preparation,
 					target.model,
 					target.apiKey,
 					target.headers,
 					instructions,
-					ctx.signal,
+					primarySignal,
 					target.thinkingLevel,
 					undefined,
 					target.env,
 				);
+				// Pi can resolve an aborted stream with partial text instead of throwing.
+				primarySignal?.throwIfAborted();
 			} catch (err) {
 				if (ctx.signal?.aborted) {
 					return;
@@ -210,6 +218,7 @@ export default function autoCompaction(pi: ExtensionAPI) {
 					throw err;
 				}
 				const fallbackAuth = await ctx.modelRegistry.getApiKeyAndHeaders(ctx.model);
+				if (ctx.signal?.aborted) return;
 				if (!fallbackAuth.ok) {
 					throw err;
 				}

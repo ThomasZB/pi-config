@@ -163,7 +163,9 @@ tool schemas or system-prompt rules to the main conversation. The part without c
 - **Turn-boundary triggering.** Auto-compaction runs at `turn_end` boundaries via
   `CompactionEntryDraft` (with an `agent_settled` fallback) so multi-step tool loops are not
   aborted mid-turn. It also intercepts `session_before_compact` so `/autocompact off` and custom
-  thresholds take effect immediately.
+  thresholds take effect immediately. During mid-turn compaction, a custom summary target has
+  five minutes for the whole text summary when a session model is available as a fallback.
+  On timeout the session model rewrites the summary from the same cut; no partial text is kept.
 - **Tail sizing and hysteresis.** The retained recent tail is sized to the room left below the
   trigger after the system prompt, tool definitions, and summary—and halved if needed so the
   compacted context lands well below the trigger. When only the latest step's tool results push
